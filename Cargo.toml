@@ -2,6 +2,9 @@
 name = "fai"
 version = "0.1.0"
 edition = "2021"
+description = "Headless-агент на Rust: цикл «модель → тул → результат» поверх GigaChat (OAuth + SSE), песочница инструментов на workspace, TUI и JSON-режим с кодами 0/1/3"
+license = "MIT"
+readme = "README.md"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

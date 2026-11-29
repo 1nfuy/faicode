@@ -176,7 +176,8 @@ mod tests {
         let token = CancellationToken::new();
         let out = run_headless(model, &temp_workspace(), "hello", &token).await;
         assert_eq!(out.code, 0, "R8: успех -> код возврата 0");
-        let parsed: serde_json::Value = serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
         assert_eq!(parsed["result"], "final answer");
         assert!(parsed.get("error").is_none());
     }
@@ -199,7 +200,8 @@ mod tests {
         let token = CancellationToken::new();
         let out = run_headless(Arc::new(FailingModel), &temp_workspace(), "hello", &token).await;
         assert_eq!(out.code, 1, "R8: ошибка -> код возврата 1");
-        let parsed: serde_json::Value = serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
         assert_eq!(parsed["error"], "model: network unreachable");
         assert!(parsed.get("result").is_none());
     }
@@ -213,7 +215,8 @@ mod tests {
         token.cancel();
         let out = run_headless(model, &temp_workspace(), "hello", &token).await;
         assert_eq!(out.code, 3, "R8: отмена -> код возврата 3");
-        let parsed: serde_json::Value = serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
         assert_eq!(parsed["error"], "cancelled");
     }
 
@@ -244,7 +247,8 @@ mod tests {
         let token = CancellationToken::new();
         let out = run_headless(Arc::new(CancellingModel), &temp_workspace(), "loop", &token).await;
         assert_eq!(out.code, 3);
-        let parsed: serde_json::Value = serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
         assert_eq!(parsed["error"], "cancelled");
     }
 
@@ -257,7 +261,8 @@ mod tests {
         let out = run_headless(model, &temp_workspace(), "hello", &token).await;
         assert_eq!(out.code, 0);
         assert!(!out.json.contains('\n'), "R8: JSON в stdout — одна строка");
-        let parsed: serde_json::Value = serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
         assert_eq!(parsed["result"], "line1\nline2 \"quoted\" \u{1f600}");
     }
 
@@ -280,10 +285,8 @@ mod tests {
             "R8: headless завис на зацикленной модели"
         );
         assert_eq!(out.code, 1, "R8: выход по лимиту шагов -> код 1 (ошибка)");
-        let parsed: serde_json::Value = serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
-        assert!(parsed["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("max steps"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.json).expect("R8: stdout — валидный JSON");
+        assert!(parsed["error"].as_str().unwrap_or("").contains("max steps"));
     }
 }

@@ -328,10 +328,9 @@ mod tests {
             1,
             "R8: stdout — ровно одна строка, получено:\n{stdout}"
         );
-        let parsed: serde_json::Value =
-            serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
-                panic!("R8: stdout — одна валидная JSON-строка, получено:\n{stdout}")
-            });
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
+            panic!("R8: stdout — одна валидная JSON-строка, получено:\n{stdout}")
+        });
         assert!(
             parsed.get("error").is_some(),
             "R8: при ошибке в stdout ключ error, получено:\n{stdout}"
