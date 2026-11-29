@@ -20,12 +20,12 @@ pub use tui::{
     check_cancel, check_cancellation, ctrl_c_cancels, dark_theme, draw, handle_ctrl_c,
     handle_event, input_cursor, input_window, is_ctrl_c, layout, on_ctrl_c, parse_color,
     restore_on_ctrl_c, restore_terminal, rounded, rounded_glyphs, run, split,
-    split_log_status_input, terminal, theme, three_zones, wrap_log_line, zone_block, zone_inner,
-    zone_rect, zones, zones_array, BorderSet, Color, Constraint, Direction, Event, Frame, KeyCode,
-    KeyEventKind, KeyModifiers, Layout, Line, Margin, Modifier, Paragraph, Rect, Span, Style,
-    Terminal as TuiTerminal, Text, Theme, Wrap, Zone, Zones, BORDER_KIND, INPUT_PLACEHOLDER,
-    MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, ROUNDED, ROUNDED_BORDERS, ROUNDED_GLYPHS,
-    ZONE_BORDERED_HEIGHT,
+    split_log_status_input, terminal, theme, three_zones, visual_line_count, wrap_log_line,
+    zone_block, zone_inner, zone_rect, zones, zones_array, BorderSet, Color, Constraint, Direction,
+    Event, Frame, KeyCode, KeyEventKind, KeyModifiers, Layout, Line, Margin, Modifier, Paragraph,
+    Rect, Span, Style, Terminal as TuiTerminal, Text, Theme, Wrap, Zone, Zones, BORDER_KIND,
+    INPUT_PLACEHOLDER, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, ROUNDED, ROUNDED_BORDERS,
+    ROUNDED_GLYPHS, ZONE_BORDERED_HEIGHT,
 };
 
 /// Core tools types (R4/R6) at the crate root — a convenient entry point for

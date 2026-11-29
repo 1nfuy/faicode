@@ -523,6 +523,14 @@ pub fn wrap_log_line(line: &str, width: u16) -> Vec<String> {
         .collect()
 }
 
+/// Сколько визуальных строк займёт лог при переносе по `width` колонок.
+/// Нужен для прокрутки и индикатора «сколько строк выше».
+pub fn visual_line_count(log: &[String], width: u16) -> usize {
+    log.iter()
+        .map(|line| wrap_log_line(line, width).len())
+        .sum()
+}
+
 /// Видимое окно ввода для одной строки: текст, который помещается в `width`
 /// колонок, и столбец курсора внутри окна. Когда курсор уходит за правый
 /// край, окно сдвигается вправо, чтобы курсор оставался видимым.
@@ -555,10 +563,12 @@ pub fn input_cursor(zones: &Zones, input: &str, cursor: usize) -> Option<(u16, u
 /// из theme; фон всего кадра и каждой зоны залит `theme.bg` — никакой клетки
 /// «терминально-чёрной» не остаётся, текст читаем на обеих палитрах.
 ///
-/// Лог прокручивается к последней строке (новые сообщения всегда видны) и
-/// переносит длинные строки. Каждая зона рендерится ровно один раз в свой
-/// прямоугольник: рамка рисуется по краю зоны, содержимое — внутри неё.
-/// Используется и в реальном цикле, и в тестах через TestBackend.
+/// Лог переносит длинные строки и прокручивается к последней строке при
+/// `scroll = 0`; `scroll` — сколько визуальных строк прокручено вверх от
+/// конца (значение ограничивает вызывающий). Каждая зона рендерится ровно
+/// один раз в свой прямоугольник: рамка рисуется по краю зоны, содержимое —
+/// внутри неё. Используется и в реальном цикле, и в тестах через TestBackend.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     frame: &mut Frame,
     zones: &Zones,
@@ -566,6 +576,7 @@ pub fn draw(
     log: &[String],
     input: &str,
     cursor: usize,
+    scroll: usize,
     status: &str,
 ) {
     // Залить весь кадр фоном темы до виджетов (ratatui: Buffer::set_style на
@@ -589,7 +600,7 @@ pub fn draw(
         .block(zone_block("log", theme))
         .style(Style::default().fg(theme.fg).bg(theme.bg));
     let visible = log_inner.height as usize;
-    let top = total.saturating_sub(visible);
+    let top = total.saturating_sub(visible).saturating_sub(scroll);
     frame.render_widget(
         log_paragraph.scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
         zones.log,
@@ -812,7 +823,7 @@ pub fn run(
         if rat_terminal
             .draw(|frame| {
                 let cursor = input.chars().count();
-                draw(frame, &zones, &theme, &log, &input, cursor, &status)
+                draw(frame, &zones, &theme, &log, &input, cursor, 0, &status)
             })
             .is_err()
         {
@@ -1011,7 +1022,8 @@ mod tests {
             "первая строка лога".to_string(),
             "вторая строка".to_string(),
         ];
-        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "ввод", 4, "готово"));
+        let _ =
+            rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "ввод", 4, 0, "готово"));
         let buffer = rat_terminal.backend().buffer();
         let has = |glyph: &str| buffer.content().iter().any(|cell| cell.symbol() == glyph);
         assert!(has("╭"), "в буфере должны быть символы скруглённой рамки");
@@ -1033,7 +1045,7 @@ mod tests {
         let theme = theme();
         // Больше строк, чем помещается во внутреннюю область лога (12-6-2=4).
         let log: Vec<String> = (0..20).map(|i| format!("line-{i:02}")).collect();
-        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "", 0, "ok"));
+        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "", 0, 0, "ok"));
         let buffer = rat_terminal.backend().buffer();
         let screen: String = buffer.content().iter().map(|c| c.symbol()).collect();
         assert!(
@@ -1044,6 +1056,36 @@ mod tests {
             !screen.contains("line-00"),
             "старые строки должны прокрутиться"
         );
+    }
+
+    #[test]
+    fn r7_visual_line_count_accounts_for_wrapping() {
+        let log = vec!["abc".to_string(), "x".repeat(9), String::new()];
+        // «x»×9 при ширине 4 — три визуальные строки; пустая — одна.
+        assert_eq!(visual_line_count(&log, 4), 1 + 3 + 1);
+        assert_eq!(visual_line_count(&[], 4), 0);
+    }
+
+    #[test]
+    fn r7_draw_scrolls_the_log_up_from_the_bottom() {
+        let backend = ratatui::backend::TestBackend::new(40, 12);
+        let mut rat_terminal = RatTerminal::new(backend).unwrap();
+        let zones = layout(Rect::new(0, 0, 40, 12));
+        let theme = theme();
+        let log: Vec<String> = (0..20).map(|i| format!("line-{i:02}")).collect();
+        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "", 0, 3, "ok"));
+        let screen: String = rat_terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        // Внутренняя высота лога — 4 строки: прокрутка на 3 вверх показывает
+        // line-13..line-16, а не хвост лога.
+        assert!(screen.contains("line-13"), "верх окна: {screen}");
+        assert!(screen.contains("line-16"));
+        assert!(!screen.contains("line-19"), "хвост прокручен вниз");
     }
 
     #[test]
@@ -1084,7 +1126,7 @@ mod tests {
         let theme = theme();
         let log: Vec<String> = Vec::new();
         let input = "0123456789abcdefghij";
-        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, input, 20, "ok"));
+        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, input, 20, 0, "ok"));
         let screen: String = rat_terminal
             .backend()
             .buffer()

@@ -150,8 +150,8 @@ Zones:
 
 | Zone | What it shows |
 |---|---|
-| **log** | ASCII banner on start, `▸` requests, `◯` model answers, `✖` errors; long lines wrap and the view follows the newest line |
-| **status** | idle: `ready · provider · model · workspace · Ctrl-T theme · Ctrl-L clear · Esc exit`; running: spinner, current phase and elapsed seconds |
+| **log** | ASCII banner on start, `▸` requests, `◯` model answers, `✖` errors; long lines wrap and the view follows the newest line until you scroll up |
+| **status** | idle: `ready · provider · model · workspace · Ctrl-T theme · Ctrl-L clear · Esc exit`; running: spinner, current phase and elapsed seconds; scrolled: `↑ N lines · Esc to follow` (takes precedence) |
 | **input** | the prompt you are typing (512 characters max), cursor placed where you type |
 
 Keys:
@@ -162,8 +162,10 @@ Keys:
 | Left / Right / Home / End | move the input cursor |
 | Backspace / Delete | delete the character before / under the cursor |
 | Ctrl-P / Ctrl-N | recall the previous / next submitted prompt (readline-style) |
-| Enter | send the prompt to the agent loop |
-| Esc | quit when idle (ignored while a request is running) |
+| Up / Down | scroll the log one visual line (detaches follow) |
+| PgUp / PgDn | scroll the log one page |
+| Enter | send the prompt to the agent loop; returns the log to follow |
+| Esc | return the log to follow when scrolled; otherwise quit when idle (ignored while a request is running) |
 | Ctrl-C | cancel the running request; quit when idle — the terminal is restored in both cases |
 | Ctrl-T | cycle through all six themes |
 | Ctrl-L | clear the log (the banner comes back) |

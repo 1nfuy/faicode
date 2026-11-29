@@ -3,6 +3,7 @@
 //! Три зоны (лог / ввод / статус) с Rounded-рамками, цвета из theme; ввод
 //! печатных символов в позицию курсора, стрелки Left/Right и Home/End,
 //! Backspace/Delete, Enter/Esc, Ctrl-P/Ctrl-N (история отправленных промптов),
+//! Up/Down/PgUp/PgDn (прокрутка лога; follow отключается, Esc возвращает),
 //! Ctrl-C (отмена работающего запроса или выход в простое), Ctrl-T
 //! (циклическое переключение тем), Ctrl-L (очистить лог), Ctrl-U (очистить
 //! ввод). Запрос уходит в агентский цикл R2/R3/R5 на
@@ -43,6 +44,8 @@ const TICK: Duration = Duration::from_millis(120);
 const MAX_INPUT_CHARS: usize = 512;
 /// Сколько отправленных промптов помнит Ctrl-P / Ctrl-N.
 const MAX_PROMPT_HISTORY: usize = 100;
+/// Предел лога в памяти: старые строки отбрасываются.
+const MAX_LOG_LINES: usize = 10_000;
 
 /// Готовый ответ агента вместе с историей диалога после прогона.
 #[derive(Debug, Clone)]
@@ -95,6 +98,12 @@ struct UiState {
     history_pos: Option<usize>,
     /// Текст, набранный до входа в историю: возвращается за её концом.
     draft: String,
+    /// Насколько визуальных строк лог прокручен вверх от конца (0 — follow).
+    scroll: usize,
+    /// Ширина внутренней области лога на последнем кадре (для переносов).
+    log_width: u16,
+    /// Высота внутренней области лога на последнем кадре (размер страницы).
+    log_page: usize,
     status: String,
     running: bool,
     token: Option<CancellationToken>,
@@ -120,6 +129,9 @@ impl UiState {
             history: Vec::new(),
             history_pos: None,
             draft: String::new(),
+            scroll: 0,
+            log_width: 0,
+            log_page: 0,
             status: idle_status(config),
             running: false,
             token: None,
@@ -254,6 +266,51 @@ impl UiState {
         }
     }
 
+    /// Дописать строку в лог. Если лог прокручен вверх, позиция сохраняется:
+    /// новая строка не утаскивает вид к концу. Старые строки сверх лимита
+    /// отбрасываются вместе с их визуальной высотой.
+    fn log_push(&mut self, line: String) {
+        if self.scroll > 0 {
+            let added = tui::wrap_log_line(&line, self.log_width).len();
+            self.scroll = self.scroll.saturating_add(added);
+        }
+        self.log.push(line);
+        self.trim_log();
+    }
+
+    fn trim_log(&mut self) {
+        if self.log.len() <= MAX_LOG_LINES {
+            return;
+        }
+        let excess = self.log.len() - MAX_LOG_LINES;
+        let removed: Vec<String> = self.log.drain(..excess).collect();
+        if self.scroll > 0 {
+            let dropped: usize = removed
+                .iter()
+                .map(|line| tui::wrap_log_line(line, self.log_width).len())
+                .sum();
+            self.scroll = self.scroll.saturating_sub(dropped);
+        }
+    }
+
+    /// Предел прокрутки: насколько визуальных строк лога выше окна.
+    fn max_scroll(&self) -> usize {
+        let total = tui::visual_line_count(&self.log, self.log_width);
+        total.saturating_sub(self.log_page)
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_add(lines);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
     /// Отправить введённый текст в агент. Возвращает `false`, если промпт
     /// пуст или запрос уже идёт (ввод тогда не очищаем).
     fn submit(&mut self, prompt: &str, config: &Config, tx: &UnboundedSender<AppEvent>) -> bool {
@@ -261,7 +318,7 @@ impl UiState {
         if prompt.is_empty() || self.running {
             return false;
         }
-        self.log.push(format!("▸ {prompt}"));
+        self.log_push(format!("▸ {prompt}"));
         self.record_prompt(prompt);
         self.status = "request to model…".to_string();
         self.running = true;
@@ -309,41 +366,49 @@ impl UiState {
         match result {
             Ok(done) => {
                 if done.text.trim().is_empty() {
-                    self.log.push("◯ (empty response)".to_string());
+                    self.log_push("◯ (empty response)".to_string());
                 } else {
                     for line in done.text.lines() {
-                        self.log.push(format!("◯ {line}"));
+                        self.log_push(format!("◯ {line}"));
                     }
                 }
                 self.session.replace(done.history);
                 self.status = format!("done · {} messages in history", self.session.len());
             }
             Err(msg) if msg == "cancelled" => {
-                self.log.push("✖ cancelled".to_string());
+                self.log_push("✖ cancelled".to_string());
                 self.status = "cancelled".to_string();
             }
             Err(msg) => {
-                self.log.push(format!("✖ {msg}"));
+                self.log_push(format!("✖ {msg}"));
                 self.status = "error".to_string();
             }
         }
     }
 
-    /// Строка статуса для нижней зоны: спиннер и время запроса, если идёт.
+    /// Строка статуса для нижней зоны: спиннер и время запроса, если идёт,
+    /// и индикатор прокрутки, если лог отведён от конца.
     fn status_line(&self) -> String {
-        if !self.running {
-            return self.status.clone();
+        let base = if self.running {
+            let frame = SPINNER[self.spinner % SPINNER.len()];
+            let elapsed = self.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+            format!("{frame} {} · {elapsed}s", self.status)
+        } else {
+            self.status.clone()
+        };
+        if self.scroll > 0 {
+            format!("{base} · ↑ {} lines · Esc to follow", self.scroll)
+        } else {
+            base
         }
-        let frame = SPINNER[self.spinner % SPINNER.len()];
-        let elapsed = self.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
-        format!("{frame} {} · {elapsed}s", self.status)
     }
 
-    /// Вернуть баннер (Ctrl-L после очистки лога).
+    /// Вернуть баннер (Ctrl-L после очистки лога) и режим follow.
     fn reset_log(&mut self) {
         self.log.clear();
         self.log
             .extend(FAICODE_BANNER.iter().map(|s| (*s).to_string()));
+        self.scroll = 0;
     }
 }
 
@@ -427,14 +492,40 @@ fn handle_key(
             state.move_end();
             false
         }
+        KeyCode::Up => {
+            state.scroll_up(1);
+            false
+        }
+        KeyCode::Down => {
+            state.scroll_down(1);
+            false
+        }
+        KeyCode::PageUp => {
+            state.scroll_up(state.log_page.max(1));
+            false
+        }
+        KeyCode::PageDown => {
+            state.scroll_down(state.log_page.max(1));
+            false
+        }
         KeyCode::Enter => {
+            // Отправка возвращает лог в режим follow.
+            state.scroll = 0;
             let prompt = state.input.clone();
             if state.submit(&prompt, config, tx) {
                 state.reset_input();
             }
             false
         }
-        KeyCode::Esc => !state.running,
+        KeyCode::Esc => {
+            // Если лог прокручен — сначала вернуться к концу, выход потом.
+            if state.scroll > 0 {
+                state.scroll = 0;
+                false
+            } else {
+                !state.running
+            }
+        }
         _ => false,
     }
 }
@@ -517,6 +608,9 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
             break;
         }
         let zones = tui::layout(size);
+        state.log_width = tui::zone_inner(zones.log).width;
+        state.log_page = tui::zone_inner(zones.log).height as usize;
+        state.clamp_scroll();
         let status_line = state.status_line();
         if rat_terminal
             .draw(|frame| {
@@ -527,6 +621,7 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
                     &state.log,
                     &state.input,
                     state.cursor,
+                    state.scroll,
                     &status_line,
                 );
             })
@@ -619,7 +714,7 @@ mod tests {
         assert_eq!(state.input.chars().count(), MAX_INPUT_CHARS);
     }
 
-    fn press(state: &mut UiState, code: KeyCode, modifiers: KeyModifiers) {
+    fn press(state: &mut UiState, code: KeyCode, modifiers: KeyModifiers) -> bool {
         let cfg = Config::default();
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut theme = tui::theme();
@@ -629,7 +724,7 @@ mod tests {
             &mut theme,
             &cfg,
             &tx,
-        );
+        )
     }
 
     #[test]
@@ -718,6 +813,83 @@ mod tests {
         press(&mut state, KeyCode::Char('!'), KeyModifiers::NONE);
         assert_eq!(state.history_pos, None);
         assert!(state.input.ends_with('!'));
+    }
+
+    fn state_with_log(lines: usize) -> UiState {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        // Тестовый лог без баннера: только строки под контролем теста.
+        state.log.clear();
+        state.log_width = 20;
+        state.log_page = 4;
+        for i in 0..lines {
+            state.log_push(format!("l{i}"));
+        }
+        state
+    }
+
+    #[test]
+    fn scroll_keys_move_and_escape_returns_to_follow() {
+        let mut state = state_with_log(10);
+        assert_eq!(state.max_scroll(), 6);
+
+        press(&mut state, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(state.scroll, 1);
+        press(&mut state, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(state.scroll, 5);
+        press(&mut state, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(state.scroll, 1);
+        press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(state.scroll, 0);
+
+        press(&mut state, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(state.scroll, 1);
+        // Esc при прокрутке возвращает follow, а не выходит.
+        assert!(!press(&mut state, KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(state.scroll, 0);
+        // Внизу Esc по-прежнему выход.
+        assert!(press(&mut state, KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn scroll_is_clamped_and_status_shows_the_indicator() {
+        let mut state = state_with_log(10);
+        state.scroll = 999;
+        state.clamp_scroll();
+        assert_eq!(state.scroll, 6);
+        assert!(state.status_line().contains("↑ 6 lines"));
+        state.scroll = 0;
+        assert!(!state.status_line().contains('↑'));
+    }
+
+    #[test]
+    fn new_output_keeps_the_scrolled_view_anchored() {
+        let mut state = state_with_log(10);
+        state.scroll = 3;
+        let top = |state: &UiState| {
+            tui::visual_line_count(&state.log, state.log_width)
+                .saturating_sub(state.log_page)
+                .saturating_sub(state.scroll)
+        };
+        let before = top(&state);
+        state.log_push("new line".to_string());
+        assert_eq!(top(&state), before);
+    }
+
+    #[test]
+    fn log_is_capped_at_ten_thousand_lines() {
+        let mut state = UiState::new(&Config::default());
+        state.log.clear();
+        state.log_width = 20;
+        for i in 0..(MAX_LOG_LINES + 5) {
+            state.log_push(format!("l{i}"));
+        }
+        assert_eq!(state.log.len(), MAX_LOG_LINES);
+        assert_eq!(state.log.first().map(String::as_str), Some("l5"));
+        assert_eq!(
+            state.log.last().map(String::as_str),
+            Some(format!("l{}", MAX_LOG_LINES + 4).as_str())
+        );
     }
 
     #[test]
