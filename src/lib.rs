@@ -53,7 +53,9 @@ pub use headless::{format_headless_error, run_headless, HeadlessOutput};
 /// agent request on the provider from the config; `Config` holds the provider
 /// settings (env/file/CLI, see `config`).
 pub use app::run_app;
-pub use config::Config;
+pub use config::{
+    list_profiles, normalize_profile_name, CliOverrides, Config, FileLayer, PROFILE_KEYS,
+};
 pub use session::{
     load_session, save_session, session_file, sessions_dir, workspace_key, SavedSession, Session,
     MAX_HISTORY_MESSAGES, SESSION_SEPARATOR, SESSION_VERSION,

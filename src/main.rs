@@ -16,7 +16,7 @@
 
 use std::path::PathBuf;
 
-use faicode::config::{normalize_provider, CliOverrides, PROVIDERS};
+use faicode::config::{normalize_profile_name, normalize_provider, CliOverrides, PROVIDERS};
 use faicode::theme::{normalize_theme_name, THEME_NAMES};
 use faicode::{format_headless_error, run_app, run_headless, HeadlessOutput};
 use tokio_util::sync::CancellationToken;
@@ -33,6 +33,10 @@ struct CliArgs {
     tui: bool,
     /// `--new` — не загружать сохранённую сессию workspace (начать заново).
     new_session: bool,
+    /// `--profile NAME` — активный профиль из `[profile.NAME]`.
+    profile: Option<String>,
+    /// `--list-profiles` — вывести имена профилей (по одному в строке), код 0.
+    list_profiles: bool,
     /// Промпт: `--prompt TEXT` или позиционный аргумент, иначе stdin (R8).
     prompt: Option<String>,
     /// Корень песочницы (R4): `--workspace PATH` (здесь; приоритет CLI).
@@ -107,6 +111,19 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
             }
             "--new" => {
                 args.new_session = true;
+            }
+            "--list-profiles" => {
+                args.list_profiles = true;
+            }
+            "--profile" => {
+                let raw = flag_value(&mut iter, "--profile")?;
+                let name = normalize_profile_name(&raw).ok_or_else(|| {
+                    format!(
+                        "{BIN_NAME}: --profile: недопустимое имя {raw:?} \
+                         (разрешены буквы, цифры, '_', '-', '.')"
+                    )
+                })?;
+                args.profile = Some(name.to_string());
             }
             "--prompt" => {
                 let value = iter
@@ -220,6 +237,7 @@ fn cli_overrides(args: &CliArgs) -> CliOverrides {
         workspace: args.workspace.clone(),
         theme: args.theme.clone(),
         config_file: args.config_file.clone(),
+        profile: args.profile.clone(),
     }
 }
 
@@ -328,7 +346,8 @@ async fn main() {
         write_stream(
             "faicode — TUI agent (R7) with headless mode (R8)\n\
              usage: faicode [--tui | --headless] [--prompt TEXT] [--workspace PATH] [--new]\n\
-                            [--config PATH] [--provider gigachat|openai] [--api-key KEY]\n\
+                            [--config PATH] [--profile NAME] [--list-profiles]\n\
+                            [--provider gigachat|openai] [--api-key KEY]\n\
                             [--client-id ID] [--client-secret SECRET]\n\
                             [--auth-endpoint URL] [--api-endpoint URL] [--model NAME]\n\
                             [--temperature N] [--timeout SECS] [--leeway SECS]\n\
@@ -336,6 +355,9 @@ async fn main() {
                             [--help] [--version]\n\
              providers: gigachat (default) or openai — any OpenAI-compatible\n\
              chat/completions endpoint (--api-endpoint, --api-key, --model).\n\
+             profiles: [profile.NAME] sections in the config set provider/model\n\
+             per profile; --profile NAME, FAI_PROFILE or profile = NAME selects\n\
+             one. --list-profiles prints available names, one per line.\n\
              TUI by default; Ctrl-T cycles themes. --headless prints one JSON\n\
              line to stdout {\"result\":\"...\"} / {\"error\":\"...\"}; if both\n\
              --tui and --headless are given, --tui wins.\n\
@@ -351,6 +373,26 @@ async fn main() {
     }
 
     let overrides = cli_overrides(&args);
+    if args.list_profiles {
+        // Информационный флаг: имена профилей по одному в строке, код 0.
+        match faicode::config::list_profiles(&overrides).await {
+            Ok(names) => {
+                for name in names {
+                    write_stream(&format!("{name}\n"), false).await;
+                }
+                std::process::exit(0);
+            }
+            Err(message) => {
+                let out = HeadlessOutput {
+                    json: format_headless_error(&format!("config: {message}")),
+                    code: 1,
+                };
+                let code = emit(&out).await;
+                write_stream(&format!("{BIN_NAME}: config: {message}\n"), true).await;
+                std::process::exit(code);
+            }
+        }
+    }
     let config = match faicode::config::Config::load(&overrides).await {
         Ok(c) => c,
         Err(message) => {
@@ -419,6 +461,27 @@ mod tests {
         let args = parse_tokens(&["--new".to_string()]).unwrap();
         assert!(args.new_session);
         assert!(!args.headless);
+    }
+
+    #[test]
+    fn r8_parse_tokens_profile_flags() {
+        let args = parse_tokens(&[
+            "--profile".to_string(),
+            "work".to_string(),
+            "--list-profiles".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(args.profile, Some("work".to_string()));
+        assert!(args.list_profiles);
+
+        // Пробелы обрезаются, регистр значим.
+        let args = parse_tokens(&["--profile".to_string(), " Work ".to_string()]).unwrap();
+        assert_eq!(args.profile, Some("Work".to_string()));
+
+        let err = parse_tokens(&["--profile".to_string(), "bad name".to_string()]).unwrap_err();
+        assert!(err.contains("--profile"), "bad profile rejected: {err}");
+        let err = parse_tokens(&["--profile".to_string()]).unwrap_err();
+        assert!(err.contains("--profile"));
     }
 
     #[test]
@@ -664,6 +727,49 @@ mod tests {
         let _parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
             panic!("R8: stdout при битом аргументе — валидный JSON, получено:\n{stdout}")
         });
+    }
+
+    #[test]
+    fn r8_binary_list_profiles_prints_one_name_per_line_and_exits_zero() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("faicode-profiles-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let conf = dir.join("fai.conf");
+        std::fs::write(
+            &conf,
+            "provider = gigachat\n[profile.work]\nmodel = a\n[profile.local]\nprovider = openai\n",
+        )
+        .expect("write");
+        let conf_arg = conf.to_string_lossy().into_owned();
+        let output = run_fai_bin(&["--list-profiles", "--config", &conf_arg], 90)
+            .expect("R8: бинарник fai не собрался/не запустился/завис (лимит 90с)");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "stdout:\n{stdout}");
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            vec!["local", "work"],
+            "stdout:\n{stdout}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r8_binary_invalid_profile_flag_exits_one_with_single_error_json_line() {
+        let output = run_fai_bin(
+            &["--headless", "--prompt", "hi", "--profile", "bad name"],
+            90,
+        )
+        .expect("R8: бинарник fai не собрался/не запустился/завис (лимит 90с)");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "stdout:\n{stdout}");
+        assert_eq!(stdout.lines().count(), 1, "stdout:\n{stdout}");
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|_| panic!("R8: stdout — валидный JSON, получено:\n{stdout}"));
+        assert!(parsed.get("error").is_some(), "stdout:\n{stdout}");
     }
 
     #[test]

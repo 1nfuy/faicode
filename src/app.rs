@@ -145,7 +145,7 @@ impl UiState {
             log_page: 0,
             session_workspace: config.workspace.clone(),
             model: config.model.clone(),
-            profile: String::new(),
+            profile: config.profile.clone(),
             status: idle_status(config),
             running: false,
             token: None,
@@ -473,10 +473,16 @@ impl UiState {
     }
 }
 
-/// Статус в простое: провайдер, модель, workspace и доступные клавиши.
+/// Статус в простое: активный профиль (если выбран), провайдер, модель,
+/// workspace и доступные клавиши.
 fn idle_status(config: &Config) -> String {
+    let profile = if config.profile.is_empty() {
+        String::new()
+    } else {
+        format!("{} · ", config.profile)
+    };
     format!(
-        "ready · {} · {} · {} · Ctrl-T theme · Ctrl-L clear · Esc exit",
+        "ready · {profile}{} · {} · {} · Ctrl-T theme · Ctrl-L clear · Esc exit",
         config.provider,
         config.model,
         config.workspace.display()
@@ -1117,5 +1123,29 @@ mod tests {
         }
         assert_eq!(theme.name, "fai-dark");
         assert!(theme.is_dark());
+    }
+
+    #[test]
+    fn status_line_shows_the_active_profile_between_ready_and_provider() {
+        let cfg = Config {
+            profile: "work".to_string(),
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            ..Default::default()
+        };
+        let status = idle_status(&cfg);
+        assert!(
+            status.starts_with("ready · work · openai · gpt-4o-mini · "),
+            "status: {status}"
+        );
+        // Без профиля строка не содержит пустого сегмента.
+        let cfg = Config::default();
+        assert!(idle_status(&cfg).starts_with("ready · gigachat · "));
+        // UiState берёт профиль из конфига (для истории промптов и сессии).
+        let cfg = Config {
+            profile: "work".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(UiState::new(&cfg).profile, "work");
     }
 }

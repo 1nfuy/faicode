@@ -5,7 +5,7 @@ agent loop on top of **GigaChat** (OAuth + SSE) or **any OpenAI-compatible
 chat/completions API**, workspace-guarded tools, and a scriptable headless mode.
 
 <p>
-  <img src="https://img.shields.io/badge/tests-126%20passing-brightgreen" alt="tests: 126 passing">
+  <img src="https://img.shields.io/badge/tests-137%20passing-brightgreen" alt="tests: 137 passing">
   <img src="https://img.shields.io/badge/rust-edition%202021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational" alt="platforms: Windows, Linux, macOS">
@@ -60,6 +60,9 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
 - **Two providers** — GigaChat (OAuth + its `function_call` streaming) and any
   OpenAI-compatible chat/completions server (OpenAI, OpenRouter, Ollama, LM
   Studio, vLLM, llama.cpp). Pick one with `--provider openai`.
+- **Named profiles** — `[profile.NAME]` sections in the config give each
+  provider/model/credential set a name; `--profile work` (or `FAI_PROFILE`)
+  picks one, `--list-profiles` lists them.
 - **Real streaming** — responses are consumed as SSE chunks, including
   incrementally assembled tool-call arguments. Text appears as it arrives.
 - **Three-zone TUI** — log, status and input with Rounded borders; six palettes
@@ -78,7 +81,7 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
   the display log and prompt history; `--new` starts over.
 - **Async all the way down** — tokio for HTTP, files, processes, stdin and
   signals; no blocking IO in async paths.
-- **Offline test suite** — 126 tests, including acceptance tests that run the
+- **Offline test suite** — 137 tests, including acceptance tests that run the
   actual binary; no network or credentials required.
 
 ## Requirements
@@ -147,6 +150,8 @@ faicode "review src/tools.rs"
 faicode --prompt "write a test for resolve_within" --workspace ./project
 faicode --model GigaChat --theme midnight
 faicode --provider openai --api-endpoint http://localhost:1234/v1 --model local
+faicode --profile work                      # provider/model from [profile.work]
+faicode --list-profiles                     # available profile names
 faicode --new                               # ignore the saved session
 ```
 
@@ -155,7 +160,7 @@ Zones:
 | Zone | What it shows |
 |---|---|
 | **log** | ASCII banner on start, `▸` requests, `◯` model answers, `✖` errors; long lines wrap and the view follows the newest line until you scroll up |
-| **status** | idle: `ready · provider · model · workspace · Ctrl-T theme · Ctrl-L clear · Esc exit`; running: spinner, current phase and elapsed seconds; scrolled: `↑ N lines · Esc to follow` (takes precedence) |
+| **status** | idle: `ready · profile · provider · model · workspace · Ctrl-T theme · Ctrl-L clear · Esc exit` (the profile is omitted when none is selected); running: spinner, current phase and elapsed seconds; scrolled: `↑ N lines · Esc to follow` (takes precedence) |
 | **input** | the prompt you are typing (512 characters max), cursor placed where you type |
 
 Keys:
@@ -235,7 +240,9 @@ faicode --headless --prompt "summarize README.md" | jq -r '.result // .error'
 
 ## Configuration
 
-Priority: **CLI flags > environment (`FAI_*`) > config file > defaults.**
+Priority: **CLI flags > environment (`FAI_*`) > config file > defaults.** With
+profiles the file layer expands to **global top-level → global profile →
+project top-level → project profile** (see [Profiles](#profiles)).
 
 | Environment variable | CLI flag | File key | Default | Purpose |
 |---|---|---|---|---|
@@ -251,10 +258,14 @@ Priority: **CLI flags > environment (`FAI_*`) > config file > defaults.**
 | `FAI_LEEWAY_SECS` | `--leeway SECS` | `leeway_secs` | `120` | Refresh the token this many seconds before expiry |
 | `FAI_WORKSPACE` | `--workspace PATH` | `workspace` | current directory | Root of the tools sandbox |
 | `FAI_THEME` | `--theme NAME` | `theme` | `fai` | TUI palette: `fai`, `violet`, `paper`, `fai-dark`, `midnight`, `nord` (aliases: `light`, `dark`, `lavender`) |
+| `FAI_PROFILE` | `--profile NAME` | `profile` | — | Active `[profile.NAME]` section (CLI > env > file) |
 | `FAI_CONFIG` | `--config PATH` | — | — | Explicit config file, skips the default search |
+| — | `--list-profiles` | — | — | Print profile names, one per line, exit `0` |
 
-Config file lookup: `--config PATH`, then `$FAI_CONFIG`, then `./fai.conf`,
-then `$HOME/.fai/config` (`%USERPROFILE%\.fai\config` on Windows).
+Config files: `$HOME/.fai/config` (global) is read first and `./fai.conf`
+(project) second; keys merge per key with the project winning. `--config PATH`
+or `$FAI_CONFIG` means **that file only** (`%USERPROFILE%\.fai\config` on
+Windows for the global file).
 
 Format: `key = value` lines; `#` and `;` start comments; values may be quoted.
 
@@ -280,6 +291,52 @@ theme = midnight
 The config file may contain an API key: keep it out of version control
 (`~/.fai/config` or an untracked `fai.conf`), or use `FAI_API_KEY` /
 `--api-key` instead.
+
+### Profiles
+
+Keep a global config with credentials and named presets in
+`~/.fai/config`, then just pick a name on the command line:
+
+```ini
+# ~/.fai/config — top-level values are the defaults for every profile
+timeout_secs = 120
+
+[profile.work]
+provider = openai
+api_endpoint = https://api.openai.com/v1
+api_key = "..."
+model = gpt-4o-mini
+
+[profile.local]
+provider = openai
+api_endpoint = http://localhost:11434/v1
+model = llama3.1
+
+[profile.sber]
+client_id = "..."
+client_secret = "..."
+model = GigaChat-Pro
+```
+
+```sh
+faicode --profile local
+FAI_PROFILE=work faicode
+faicode --list-profiles
+```
+
+Selection: `--profile NAME` > `FAI_PROFILE` > top-level `profile = NAME` in a
+config file (the project file wins over the global one). Names are trimmed,
+case-sensitive (`work` ≠ `Work`) and may contain letters, digits, `_`, `-` and
+`.`; an invalid section name in a file is ignored, while an invalid `--profile`
+or `FAI_PROFILE` prints a JSON error line and exits `1`.
+
+Allowed profile keys: `provider`, `api_endpoint`, `auth_endpoint`, `api_key`,
+`client_id`, `client_secret`, `model`, `temperature`, `timeout_secs`,
+`leeway_secs`. `workspace` and `theme` stay global and are ignored inside a
+profile. Precedence per key: defaults → global top-level → global profile →
+project top-level → project profile → env → CLI. The status line shows the
+active profile (`ready · work · openai · …`); the saved session is keyed by
+workspace, not by profile (see [Sessions](#sessions)).
 
 ### Providers
 
@@ -419,7 +476,8 @@ src/
   tui.rs      R7 primitives: three zones, Rounded borders, wrap, autoscroll,
               cursor, background fill, terminal restore
   headless.rs R8: one JSON line, exit-code mapping, cancellation
-  config.rs   CLI/env/file/defaults, validation, config-file discovery
+  config.rs   CLI/env/file/defaults, [profile.NAME] layers and precedence,
+              validation, global+project config discovery
   session.rs  bounded dialog history, cancellation-token helper, and the
               per-workspace saved session ($HOME/.fai/sessions, atomic write)
   theme.rs    🎨 six palettes (FAI MSU light/dark, violet, paper, midnight,
@@ -431,7 +489,7 @@ src/
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --all-targets          # 126 tests: 117 unit + 9 binary acceptance
+cargo test --all-targets          # 137 tests: 125 unit + 12 binary acceptance
 cargo build --release
 ```
 

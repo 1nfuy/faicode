@@ -12,7 +12,7 @@
   <!-- стек и контракт -->
   <img src="https://img.shields.io/badge/rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT">
-  <img src="https://img.shields.io/badge/tests-126%20passed-brightgreen" alt="tests: 126 passed">
+  <img src="https://img.shields.io/badge/tests-137%20passed-brightgreen" alt="tests: 137 passed">
   <img src="https://img.shields.io/badge/stdout-JSON%200%2F1%2F3-blueviolet" alt="stdout: one JSON line, exit 0/1/3">
   <img src="https://img.shields.io/badge/async-tokio-blue" alt="async: tokio">
   <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-informational" alt="platform: windows | linux | macos">
@@ -55,7 +55,14 @@
 Принципы (`AGENTS.md`): никаких `unwrap`/`expect` вне тестов, никакого
 блокирующего IO в async (только `tokio::fs` / `tokio::process` / `tokio::io`),
 цвета — только в `src/theme.rs`, отмена — `CancellationToken`. Не понял
-требование — остановился и спросил, не гадаю. Фон зон и текста заливается
+требование — остановился и спросил, не гадаю.
+
+Профили: секции `[profile.NAME]` в конфиге задают провайдера, модель и ключи
+по имени — `--profile NAME`, `FAI_PROFILE` или `profile = NAME`; список —
+`--list-profiles`. Сессии TUI автосохраняются по workspace и переживают
+перезапуск (`--new` — начать заново).
+
+Фон зон и текста заливается
 `theme.bg` в [`src/tui.rs`](src/tui.rs) (`draw`), чтобы никакая клетка не
 оставалась «терминально-чёрной» (тёмный текст на чёрном фоне нечитаем).
 
@@ -64,7 +71,7 @@
 ```sh
 cargo build              # debug: target/debug/faicode
 cargo build --release    # оптимизированный: target/release/faicode
-cargo test               # 126 тестов: unit + приёмочные на бинарнике
+cargo test               # 137 тестов: unit + приёмочные на бинарнике
 ```
 
 Как ещё можно собрать — см. [Сборка](#сборка).
@@ -80,14 +87,17 @@ FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... faicode   # GigaChat настроен и
 faicode --provider openai --api-endpoint https://api.openai.com/v1 \
         --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
 faicode --provider openai --api-endpoint http://localhost:11434/v1 --model llama3.1
+faicode --profile work        # провайдер/модель из [profile.work]
+faicode --list-profiles       # доступные имена профилей
 faicode --new                 # не загружать сохранённую сессию
 ```
 
 Зоны (R7): **лог** (всё доступное место сверху; при старте — многострочный
 ASCII-баннер FAICODE; длинные строки переносятся, вид автопрокручивается к
 последнему сообщению, пока вы не прокрутите вверх), **статус** (строка над
-вводом; провайдер, модель, workspace, спиннер и секунды запроса, пока он идёт;
-при прокрутке — `↑ N lines · Esc to follow`), **ввод** (последняя строка —
+вводом; активный профиль, если выбран, провайдер, модель, workspace, спиннер и
+секунды запроса, пока он идёт; при прокрутке — `↑ N lines · Esc to follow`),
+**ввод** (последняя строка —
 набираемый текст виден сразу, акцентный цвет на фоне темы). Ответ модели
 дописывается в лог с `◯ `, запрос — с `▸ `, ошибки — с `✖ `. Диалог
 многоходовый: предыдущие вопросы и ответы уходят со следующим запросом
@@ -165,7 +175,7 @@ Rust, работают все стандартные сборки cargo:
 | запуск с флагами | `cargo run -- --headless --prompt hi` | всё после `--` уходит в CLI `faicode` |
 | установка локально | `cargo install --path .` | кладёт `faicode` в `~/.cargo/bin` (добавить в PATH) |
 | установка из реестра | `cargo install faicode` | заработает после `cargo publish` на crates.io |
-| тесты | `cargo test` | 126 тестов (unit + приёмочные на бинарнике) |
+| тесты | `cargo test` | 137 тестов (unit + приёмочные на бинарнике) |
 | проверка форматирования | `cargo fmt --check` | проверка стиля кода |
 
 Кросс-компиляция — как для любого Rust-бинарника: добавить таргет и собрать:
@@ -205,7 +215,9 @@ FAI по умолчанию); зоны TUI заливают `theme.bg`, так �
 
 ## ⚙️ Настройки провайдера (и не только): за что отвечает каждая переменная
 
-Приоритет: **CLI-флаги > env (`FAI_*`) > конфиг-файл > дефолты.**
+Приоритет: **CLI-флаги > env (`FAI_*`) > конфиг-файл > дефолты.** С профилями
+уровень файла раскладывается на **глобальный top-level → глобальный профиль →
+проектный top-level → проектный профиль** (см. [Профили](#-профили)).
 
 | Переменная окружения | Флаг CLI | Ключ файла | За что отвечает | По умолчанию |
 |---|---|---|---|---|
@@ -221,11 +233,15 @@ FAI по умолчанию); зоны TUI заливают `theme.bg`, так �
 | `FAI_LEEWAY_SECS` | `--leeway SECS` | `leeway_secs` | Запас до истечения токена (сек), при котором `ensure_token` обновляет токен заранее (R1) | `120` |
 | `FAI_WORKSPACE` | `--workspace PATH` | `workspace` | Корень песочницы инструментов (R4): read/write/list/bash работают только внутри; путь вне или симлинк наружу → отказ | текущий каталог |
 | `FAI_THEME` | `--theme NAME` | `theme` | Тема TUI (R7): `fai`, `violet`, `paper`, `fai-dark`, `midnight`, `nord` (алиасы `light`, `dark`, `lavender`). Hex-значения палитр — только в `src/theme.rs` | `fai` |
+| `FAI_PROFILE` | `--profile NAME` | `profile` | Активная секция `[profile.NAME]` (CLI > env > файл) | — |
 | `FAI_CONFIG` | `--config PATH` | — | Явный путь к конфиг-файлу настроек (обходит поиск `./fai.conf` и `~/.fai/config`) | — |
+| — | `--list-profiles` | — | Вывести имена профилей по одному в строке, код 0 | — |
 
-Формат файла (`fai.conf` рядом с запуском, `~/.fai/config`, или `--config PATH`):
-строки `ключ = значение`, комментарии `#`/`;`, значения можно в кавычках;
-неизвестные ключи и битые числа молча игнорируются (валидные применяются).
+Файлы: сначала глобальный `$HOME/.fai/config` (`%USERPROFILE%\.fai\config` на
+Windows), затем проектный `./fai.conf`; ключи сливаются по одному, проектный
+побеждает. `--config PATH` или `$FAI_CONFIG` — **только этот файл**. Строки
+`ключ = значение`, комментарии `#`/`;`, значения можно в кавычках; неизвестные
+ключи и битые числа молча игнорируются (валидные применяются).
 
 ```ini
 # GigaChat (по умолчанию)
@@ -253,6 +269,52 @@ theme = midnight
 Без `client_id`/`client_secret` GigaChat честно падает
 `{"error":"oauth: ..."}` кодом 1 — не паника и не зависание (таймаут reqwest
 рвёт зависший сетевой шаг, лимит R5 рвёт зацикленную модель).
+
+### 🎭 Профили
+
+Держите глобальный конфиг с ключами и именованными пресетами в
+`~/.fai/config`, а в командной строке указывайте только имя:
+
+```ini
+# ~/.fai/config — top-level значения действуют для всех профилей
+timeout_secs = 120
+
+[profile.work]
+provider = openai
+api_endpoint = https://api.openai.com/v1
+api_key = "..."
+model = gpt-4o-mini
+
+[profile.local]
+provider = openai
+api_endpoint = http://localhost:11434/v1
+model = llama3.1
+
+[profile.sber]
+client_id = "..."
+client_secret = "..."
+model = GigaChat-Pro
+```
+
+```sh
+faicode --profile local
+FAI_PROFILE=work faicode
+faicode --list-profiles
+```
+
+Выбор: `--profile NAME` > `FAI_PROFILE` > top-level `profile = NAME` в файле
+(проектный файл бьёт глобальный). Имя обрезается по пробелам, регистр значим
+(`work` ≠ `Work`), допустимы буквы, цифры, `_`, `-`, `.`. Недопустимое имя
+секции в файле игнорируется; недопустимый `--profile` или `FAI_PROFILE` —
+JSON-строка ошибки и код 1.
+
+Ключи профиля: `provider`, `api_endpoint`, `auth_endpoint`, `api_key`,
+`client_id`, `client_secret`, `model`, `temperature`, `timeout_secs`,
+`leeway_secs`. `workspace` и `theme` — глобальные и внутри профиля
+игнорируются. Приоритет по ключу: дефолты → глобальный top-level → глобальный
+профиль → проектный top-level → проектный профиль → env → CLI. Статус
+показывает активный профиль (`ready · work · openai · …`); сохранённая сессия
+привязана к workspace, а не к профилю (см. [Сессии](#-сессии)).
 
 ### 🧩 Провайдеры
 
@@ -302,7 +364,8 @@ src/
              автопрокрутка, курсор, Ctrl-C
   theme.rs   🎨 шесть палитр (FAI светлая/тёмная, violet, paper, midnight,
              Nord) — только здесь есть цвета
-  config.rs  настройки: CLI/env/файл/дефолты (R1/R8), FAI_CONFIG, валидация
+  config.rs  настройки: CLI/env/файл/дефолты (R1/R8), слои [profile.NAME]
+             и приоритет, глобальный+проектный конфиг, валидация
   session.rs ограниченная многоходовая история, хелпер отмены и сохранённая
              сессия workspace ($HOME/.fai/sessions, атомарная запись)
 ```
@@ -321,6 +384,7 @@ src/
 - 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, заливка фона, автопрокрутка, клампинг курсора, Ctrl-C восстанавливает терминал, Ctrl-T обходит все шесть тем по кругу
 - 🧾 R8: `cargo test` сам собирает актуальный `target/debug/faicode` и гоняет его без сети/секретов: пустой client_id → код 1 c одной JSON-строкой, битый флаг → код 1, `--help`/`--version` → код 0; headless с пустым промптом → код 1
 - ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, `FAI_CONFIG`, NaN temperature / нулевой timeout отвергаются, workspace пуст до `load`, имена тем и алиасы нормализуются, неизвестная тема игнорируется, алиасы провайдера и дефолты OpenAI не затирают явные endpoint/model
+- 🎭 профили: `[profile.NAME]` сливаются по ключам (проект бьёт глобальный, проектный top-level бьёт глобальный профиль), `workspace`/`theme` в профиле игнорируются, недопустимые имена секций и значений `profile` отбрасываются, `--profile`/`FAI_PROFILE` валидируются, `--list-profiles` читает явный `--config`; в TUI статус показывает активный профиль
 - 🧠 session: ограничение истории сохраняет целые ходы; snapshot/restore лога и промптов; round-trip через диск, битый файл и чужая версия — `None`; уведомления о смене профиля/модели; TUI игнорирует устаревшие результаты отменённых прогонов
 
 ## 📦 Публикация

@@ -7,11 +7,18 @@
 //! `api_key`, `client_id`, `client_secret`, `auth_endpoint`, `api_endpoint`,
 //! `model`, `temperature`, `timeout_secs`, `leeway_secs`, `workspace`, `theme`
 //! (`fai`, `violet`, `paper`, `fai-dark`, `midnight`, `nord`; алиасы
-//! `light`/`dark`/`lavender`).
+//! `light`/`dark`/`lavender`) и `profile` — имя активного профиля.
+//!
+//! Профили — секции `[profile.NAME]` в том же файле: те же ключи, кроме
+//! `workspace` и `theme` (они всегда глобальные). Пресеты собираются из
+//! `$HOME/.fai/config` (глобальный) и `./fai.conf` (проектный) по ключам:
+//! дефолты → глобальный top-level → глобальный профиль → проектный top-level →
+//! проектный профиль → env → CLI. `--config PATH` означает «только этот файл».
 //!
 //! Чтение файла — только tokio::fs (async IO; блокирующего IO в async-путях
 //! нет, AGENTS.md). Никакого unwrap/expect вне тестов.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::theme as fai_theme;
@@ -35,6 +42,34 @@ pub const DEFAULT_PROVIDER: &str = "gigachat";
 
 /// Поддерживаемые провайдеры (канонические имена).
 pub const PROVIDERS: [&str; 2] = ["gigachat", "openai"];
+
+/// Ключи, допустимые внутри `[profile.NAME]`. `workspace` и `theme` — всегда
+/// глобальные: профиль меняет только то, как ходить к модели.
+pub const PROFILE_KEYS: [&str; 10] = [
+    "provider",
+    "api_endpoint",
+    "auth_endpoint",
+    "api_key",
+    "client_id",
+    "client_secret",
+    "model",
+    "temperature",
+    "timeout_secs",
+    "leeway_secs",
+];
+
+/// Проверить имя профиля: обрезаем пробелы, имя не пустое и состоит только из
+/// ASCII-букв, цифр, `_`, `-`, `.`. Регистр значим (`work` ≠ `Work`).
+pub fn normalize_profile_name(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        .then_some(trimmed)
+}
 
 /// Каноническое имя провайдера из значения CLI/env/файла.
 ///
@@ -68,6 +103,9 @@ pub struct CliOverrides {
     pub theme: Option<String>,
     /// Явно заданный путь к конфиг-файлу (`--config`).
     pub config_file: Option<PathBuf>,
+    /// Активный профиль (`--profile NAME`); приоритет над `FAI_PROFILE` и
+    /// `profile = NAME` в конфиг-файле.
+    pub profile: Option<String>,
 }
 
 /// Собранные настройки (R1/R8 + TUI): конфиг-файл → env → CLI-флаги.
@@ -99,6 +137,8 @@ pub struct Config {
     pub workspace: PathBuf,
     /// Тема TUI: каноническое имя из `theme::THEME_NAMES` (`fai` по умолчанию).
     pub theme: String,
+    /// Активный профиль из `[profile.NAME]` (пусто — профиль не выбран).
+    pub profile: String,
 }
 
 impl Default for Config {
@@ -116,33 +156,20 @@ impl Default for Config {
             leeway_secs: 120,
             workspace: PathBuf::new(),
             theme: fai_theme::DEFAULT_THEME.to_string(),
+            profile: String::new(),
         }
     }
 }
 
 impl Config {
-    /// Собрать конфиг: дефолты → файл (если есть) → env → CLI-флаги (высший
-    /// приоритет). Чтение файла — async IO. workspace без значения — текущий
-    /// каталог процесса.
+    /// Собрать конфиг: дефолты → глобальный файл → проектный файл (top-level,
+    /// затем секция выбранного профиля) → env → CLI-флаги (высший приоритет).
+    /// Чтение файлов — async IO. workspace без значения — текущий каталог.
     pub async fn load(overrides: &CliOverrides) -> Result<Self, String> {
+        let layers = discover_layers(overrides).await?;
+        let profile = resolve_profile(overrides, &layers)?;
         let mut cfg = Config::default();
-        let candidate = match overrides.config_file.clone() {
-            Some(path) => Some(path),
-            None => match std::env::var_os("FAI_CONFIG").map(PathBuf::from) {
-                Some(path) => Some(path),
-                None => default_config_path_async().await,
-            },
-        };
-        let file = match candidate {
-            Some(path) if tokio::fs::metadata(&path).await.is_ok() => Some(path),
-            _ => None,
-        };
-        if let Some(path) = file {
-            let text = tokio::fs::read_to_string(&path)
-                .await
-                .map_err(|e| format!("config: не читается {}: {e}", path.display()))?;
-            cfg.merge_file_text(&text);
-        }
+        cfg.apply_layers(&layers, &profile);
         cfg.merge_env();
         cfg.merge_cli(overrides);
         cfg.apply_provider_defaults();
@@ -152,16 +179,37 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Синхронный разбор текста конфиг-файла (для тестов и загрузки из памяти).
+    /// Синхронный разбор top-level ключей конфиг-файла (для тестов и загрузки
+    /// из памяти). Секции профилей здесь не применяются — их выбирает `load`.
     pub fn merge_file_text(&mut self, text: &str) {
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        let layer = FileLayer::parse(text);
+        self.apply_pairs(&layer.top, false);
+    }
+
+    /// Применить слои файлов в порядке приоритета: для каждого файла сначала
+    /// top-level, затем секция выбранного профиля. Так глобальный top-level →
+    /// глобальный профиль → проектный top-level → проектный профиль.
+    fn apply_layers(&mut self, layers: &[FileLayer], profile: &str) {
+        for layer in layers {
+            self.apply_pairs(&layer.top, false);
+            if !profile.is_empty() {
+                if let Some(pairs) = layer.profiles.get(profile) {
+                    self.apply_pairs(pairs, true);
+                }
+            }
+        }
+        self.profile = profile.to_string();
+    }
+
+    /// Применить пары «ключ = значение» по порядку (поздняя бьёт раннюю). Для
+    /// профиля — только [`PROFILE_KEYS`], чтобы `workspace`/`theme` оставались
+    /// глобальными.
+    fn apply_pairs(&mut self, pairs: &[(String, String)], profile_only: bool) {
+        for (key, value) in pairs {
+            if profile_only && !PROFILE_KEYS.contains(&key.as_str()) {
                 continue;
             }
-            if let Some((key, value)) = split_key_value(line) {
-                self.set_str(key, strip_quotes(value));
-            }
+            self.set_str(key, value);
         }
     }
 
@@ -308,22 +356,142 @@ impl Config {
     }
 }
 
-/// Путь к конфиг-файлу по умолчанию (best-effort): `./fai.conf` или
-/// `$HOME/.fai/config`. Отсутствие файла — не ошибка. Проверка существования —
-/// async (`tokio::fs`), чтобы не блокировать runtime.
-async fn default_config_path_async() -> Option<PathBuf> {
-    let cwd = PathBuf::from("./fai.conf");
-    if tokio::fs::metadata(&cwd).await.is_ok() {
-        return Some(cwd);
+/// Один разобранный конфиг-файл: top-level пары (по порядку), секции
+/// `[profile.NAME]` и выбранный на верхнем уровне профиль (`profile = NAME`).
+#[derive(Debug, Clone, Default)]
+pub struct FileLayer {
+    top: Vec<(String, String)>,
+    profiles: BTreeMap<String, Vec<(String, String)>>,
+    selected: Option<String>,
+}
+
+impl FileLayer {
+    /// Разобрать текст файла. Неизвестные секции и секции с недопустимым
+    /// именем профиля игнорируются целиком; пустые/комментарные строки тоже.
+    pub fn parse(text: &str) -> Self {
+        enum Section {
+            Top,
+            Profile(String),
+            Ignored,
+        }
+        let mut layer = Self::default();
+        let mut section = Section::Top;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            // Заголовок секции: `[profile.NAME]`.
+            if let Some(inner) = line
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                section = match inner.strip_prefix("profile.") {
+                    Some(name) => match normalize_profile_name(name) {
+                        Some(name) => Section::Profile(name.to_string()),
+                        None => Section::Ignored,
+                    },
+                    None => Section::Ignored,
+                };
+                continue;
+            }
+            let Some((key, value)) = split_key_value(line) else {
+                continue;
+            };
+            let value = strip_quotes(value).to_string();
+            match &section {
+                Section::Top if key == "profile" => {
+                    if let Some(name) = normalize_profile_name(&value) {
+                        layer.selected = Some(name.to_string());
+                    }
+                }
+                Section::Top => layer.top.push((key.to_string(), value)),
+                Section::Profile(name) => layer
+                    .profiles
+                    .entry(name.clone())
+                    .or_default()
+                    .push((key.to_string(), value)),
+                Section::Ignored => {}
+            }
+        }
+        layer
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)?;
-    let home_conf = home.join(".fai").join("config");
-    if tokio::fs::metadata(&home_conf).await.is_ok() {
-        return Some(home_conf);
+
+    /// Имена профилей, объявленных в файле (отсортированы).
+    pub fn profile_names(&self) -> Vec<String> {
+        self.profiles.keys().cloned().collect()
     }
-    None
+}
+
+/// Прочитать конфиг-слои: `--config PATH` / `$FAI_CONFIG` — только этот файл;
+/// иначе глобальный `$HOME/.fai/config`, затем проектный `./fai.conf`
+/// (отсутствие файла — не ошибка). async IO, порядок важен для приоритета.
+async fn discover_layers(overrides: &CliOverrides) -> Result<Vec<FileLayer>, String> {
+    let explicit = overrides
+        .config_file
+        .clone()
+        .or_else(|| std::env::var_os("FAI_CONFIG").map(PathBuf::from));
+    let paths: Vec<PathBuf> = match explicit {
+        Some(path) => vec![path],
+        None => {
+            let mut paths = Vec::new();
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            {
+                paths.push(PathBuf::from(home).join(".fai").join("config"));
+            }
+            paths.push(PathBuf::from("./fai.conf"));
+            paths
+        }
+    };
+    let mut layers = Vec::new();
+    for path in paths {
+        match tokio::fs::read_to_string(&path).await {
+            Ok(text) => layers.push(FileLayer::parse(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("не читается {}: {e}", path.display())),
+        }
+    }
+    Ok(layers)
+}
+
+/// Выбрать активный профиль: `--profile` > `FAI_PROFILE` > top-level
+/// `profile = NAME` (проектный файл бьёт глобальный). Недопустимое имя из
+/// CLI/env — ошибка; из файла — просто игнорируется.
+fn resolve_profile(overrides: &CliOverrides, layers: &[FileLayer]) -> Result<String, String> {
+    if let Some(raw) = &overrides.profile {
+        return normalize_profile_name(raw)
+            .map(str::to_string)
+            .ok_or_else(|| format!("недопустимое имя профиля в --profile: {raw:?}"));
+    }
+    match std::env::var("FAI_PROFILE") {
+        Ok(raw) => {
+            return normalize_profile_name(&raw)
+                .map(str::to_string)
+                .ok_or_else(|| format!("недопустимое имя профиля в FAI_PROFILE: {raw:?}"));
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("недопустимое имя профиля в FAI_PROFILE: не UTF-8".to_string());
+        }
+    }
+    Ok(layers
+        .iter()
+        .rev()
+        .filter_map(|layer| layer.selected.as_deref())
+        .find_map(normalize_profile_name)
+        .map(str::to_string)
+        .unwrap_or_default())
+}
+
+/// Имена профилей из всех конфиг-слоёв (объединение, по алфавиту). Для
+/// `--list-profiles`: `--profile` здесь не важен.
+pub async fn list_profiles(overrides: &CliOverrides) -> Result<Vec<String>, String> {
+    let layers = discover_layers(overrides).await?;
+    let mut names = BTreeSet::new();
+    for layer in &layers {
+        names.extend(layer.profiles.keys().cloned());
+    }
+    Ok(names.into_iter().collect())
 }
 
 /// Разбор строки `ключ = значение` (пробелы вокруг `=` не значимы).
@@ -484,5 +652,113 @@ mod tests {
         // workspace заполняется текущим каталогом в load(); merge сам не трогает.
         let cfg = Config::default();
         assert!(cfg.workspace.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn profile_names_are_validated_and_case_sensitive() {
+        assert_eq!(normalize_profile_name(" work "), Some("work"));
+        assert_eq!(normalize_profile_name("Work"), Some("Work"));
+        assert_eq!(normalize_profile_name("a.b-c_1"), Some("a.b-c_1"));
+        assert_eq!(normalize_profile_name(""), None);
+        assert_eq!(normalize_profile_name("   "), None);
+        assert_eq!(normalize_profile_name("bad name"), None);
+        assert_eq!(normalize_profile_name("a/b"), None);
+    }
+
+    #[test]
+    fn profile_sections_merge_per_key_with_project_winning() {
+        let global = FileLayer::parse(
+            "provider = gigachat\nmodel = GigaChat-Pro\n\
+             [profile.work]\nprovider = openai\ntemperature = 1.2\n",
+        );
+        let project = FileLayer::parse("temperature = 0.3\n[profile.work]\nmodel = local-model\n");
+        let mut cfg = Config::default();
+        cfg.apply_layers(&[global, project], "work");
+        assert_eq!(cfg.profile, "work");
+        assert_eq!(cfg.provider, "openai", "глобальный профиль");
+        assert_eq!(
+            cfg.model, "local-model",
+            "проектный профиль бьёт глобальный"
+        );
+        assert_eq!(
+            cfg.temperature, 0.3,
+            "проектный top-level бьёт глобальный профиль"
+        );
+    }
+
+    #[test]
+    fn profile_sections_cannot_override_global_workspace_or_theme() {
+        let layer = FileLayer::parse(
+            "[profile.work]\nworkspace = /tmp/elsewhere\ntheme = nord\nmodel = m\n",
+        );
+        let mut cfg = Config::default();
+        cfg.apply_layers(&[layer], "work");
+        assert_eq!(cfg.model, "m");
+        assert!(cfg.workspace.as_os_str().is_empty());
+        assert_eq!(cfg.theme, fai_theme::DEFAULT_THEME);
+    }
+
+    #[test]
+    fn invalid_profile_sections_are_ignored_and_top_level_profile_selects() {
+        let layer = FileLayer::parse(
+            "profile = Work\n[profile.bad name]\nmodel = nope\n\
+             [other]\nmodel = also-no\n[profile.Work]\nmodel = real\n",
+        );
+        assert_eq!(layer.selected.as_deref(), Some("Work"));
+        assert_eq!(layer.profile_names(), vec!["Work".to_string()]);
+        let mut cfg = Config::default();
+        cfg.apply_layers(&[layer], "Work");
+        assert_eq!(cfg.model, "real");
+    }
+
+    #[test]
+    fn unknown_profile_selection_does_not_apply_any_profile() {
+        let layer = FileLayer::parse("[profile.work]\nmodel = work-model\n");
+        let mut cfg = Config::default();
+        cfg.apply_layers(&[layer], "missing");
+        assert_eq!(cfg.profile, "missing");
+        assert_eq!(cfg.model, GIGACHAT_DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn invalid_cli_profile_is_an_error() {
+        let bad = CliOverrides {
+            profile: Some("bad name".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_profile(&bad, &[]).is_err());
+        let good = CliOverrides {
+            profile: Some(" work ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_profile(&good, &[]).unwrap(), "work");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("faicode-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn list_profiles_reads_the_explicit_config_file() {
+        let dir = temp_dir("profiles");
+        tokio::fs::create_dir_all(&dir).await.expect("mkdir");
+        let path = dir.join("fai.conf");
+        tokio::fs::write(
+            &path,
+            "provider = gigachat\n[profile.work]\nmodel = a\n[profile.local]\nprovider = openai\n",
+        )
+        .await
+        .expect("write");
+        let overrides = CliOverrides {
+            config_file: Some(path),
+            ..Default::default()
+        };
+        let names = list_profiles(&overrides).await.expect("list");
+        assert_eq!(names, vec!["local".to_string(), "work".to_string()]);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
