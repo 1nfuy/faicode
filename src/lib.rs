@@ -2,6 +2,7 @@
 //! (R4/R6), TUI (R7), headless-режим (R8). Один крейт, без workspace.
 
 pub mod agent;
+pub mod headless;
 pub mod provider;
 pub mod session;
 pub mod theme;
@@ -37,6 +38,11 @@ pub use agent::{
     Agent, AgentError, Message, Model, StepResponse, ToolCall, ToolResult, MAX_AGENT_STEPS,
     MAX_ARGUMENT_RETRIES,
 };
+
+/// Headless-режим (R8): `run_headless` гоняет цикл и отдаёт JSON-строку для
+/// stdout плюс код возврата 0 / 1 / 3; `format_headless_error` — общий JSON
+/// сериализатор ошибок stdout (`{"error":"..."}`).
+pub use headless::{format_headless_error, run_headless, HeadlessOutput};
 
 /// Провайдер GigaChat (R1) и его типы — удобная точка входа для headless-кода.
 pub use provider::{GigaChatProvider, ProviderError, Result as ProviderResult, SseStream};

@@ -11,13 +11,17 @@
 //! `None`/`Err(Cancelled)`, зависания нет. Никаких unwrap/expect вне тестов.
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::agent::{Message, Model, StepResponse};
 
 /// Ошибки провайдера (R1).
 #[derive(Error, Debug)]
@@ -75,6 +79,10 @@ pub struct GigaChatProvider {
 }
 
 impl GigaChatProvider {
+    /// Таймаут одного сетевого запроса провайдера (R1/R8): рвёт висящее
+    /// соединение чистым `Err` за 120с — «не зависание» из R5/R8, не паника.
+    const REQ_TIMEOUT_SECS: u64 = 120;
+
     /// Собрать провайдера из `client_id` и `client_secret`.
     pub fn new(client_id: &str, client_secret: &str) -> Self {
         let basic_auth = base64_of(&format!("{client_id}:{client_secret}"));
@@ -83,7 +91,10 @@ impl GigaChatProvider {
             auth_endpoint: "https://ngw.devices.sberbank.ru:9443/api/v2/oauth".to_string(),
             api_endpoint: "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
                 .to_string(),
-            client: reqwest::Client::new(),
+            client: Client::builder()
+                .timeout(Duration::from_secs(Self::REQ_TIMEOUT_SECS))
+                .build()
+                .unwrap_or_else(|_| Client::new()),
             cache: Arc::new(Mutex::new(None)),
             leeway_secs: 120,
         }
@@ -307,6 +318,51 @@ impl SseStream {
     /// Следующий кусок текста, `None` при `[DONE]`/закрытом канале/отмене.
     pub async fn next(&mut self) -> Option<Result<String>> {
         self.rx.recv().await
+    }
+}
+
+/// R8-мост: провайдер (R1) подставляется в агентский цикл (R2) как `Model`.
+///
+/// Один шаг цикла = один SSE-стрим `stream_text`: промпт — последнее
+/// пользовательское сообщение истории (пустая история — пустой промпт),
+/// куски `delta.content` склеиваются в финальный текст
+/// `StepResponse::Text`. Сетевой сбой/непарсный SSE/отмена в полёте —
+/// чистый `Err` (агент превращает его в `AgentError::Model` → headless код 1),
+/// не паника и не зависание: лимит шагов R5 ограничивает цикл сверху.
+#[async_trait]
+impl Model for GigaChatProvider {
+    async fn step(
+        &self,
+        messages: &[Message],
+        token: &CancellationToken,
+    ) -> anyhow::Result<StepResponse> {
+        if token.is_cancelled() {
+            return Err(anyhow::anyhow!("cancelled"));
+        }
+        let prompt = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .unwrap_or("");
+        let mut stream = self
+            .stream_text(prompt, token)
+            .map_err(|e| anyhow::anyhow!("provider: {e}"))?;
+        let mut text = String::new();
+        loop {
+            if token.is_cancelled() {
+                return Err(anyhow::anyhow!("cancelled"));
+            }
+            match stream.next().await {
+                Some(Ok(chunk)) => text.push_str(&chunk),
+                Some(Err(ProviderError::Cancelled)) => {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                Some(Err(e)) => return Err(anyhow::anyhow!("provider: {e}")),
+                None => break,
+            }
+        }
+        Ok(StepResponse::Text(text))
     }
 }
 

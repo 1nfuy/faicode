@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn r7_draw_renders_three_zones_with_rounded_borders() {
-        let mut backend = ratatui::backend::TestBackend::new(40, 10);
+        let backend = ratatui::backend::TestBackend::new(40, 10);
         let mut rat_terminal = RatTerminal::new(backend).unwrap();
         let zones = layout(Rect::new(0, 0, 40, 10));
         let theme = theme();
