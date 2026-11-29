@@ -99,11 +99,7 @@ pub trait Model: Send + Sync {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
-    async fn call(
-        &self,
-        arguments: &str,
-        token: &CancellationToken,
-    ) -> anyhow::Result<String>;
+    async fn call(&self, arguments: &str, token: &CancellationToken) -> anyhow::Result<String>;
 }
 
 /// Агент (R2): цикл «вызов тула -> результат -> продолжение».
@@ -185,8 +181,11 @@ impl Agent {
     ///
     /// Инструмент вызывается, пока не вернёт успех; после `MAX_ARGUMENT_RETRIES`
     /// неудачных попыток в цикл уходит последний текст ошибки (не паника, не
-    /// бесконечный ретрай). Неизвестный тул — сразу результат с текстом ошибки,
-    /// цикл продолжается.
+    /// бесконечный ретрай). Битый JSON в `arguments` (R3) не уходит в тул
+    /// молча: агент сам валидирует сырой JSON, текст ошибки («arguments:
+    /// invalid json: ...») попадает в результат тула, и цикл продолжает —
+    /// модель получает текст ошибки и может исправить аргументы. Неизвестный
+    /// тул — сразу результат с текстом ошибки, цикл продолжается.
     async fn execute_tool_call(&self, call: &ToolCall, token: &CancellationToken) -> ToolResult {
         let tool = match self.tools.iter().find(|t| t.name() == call.name) {
             Some(t) => t,
@@ -199,7 +198,15 @@ impl Agent {
                 };
             }
         };
+        // R3: битый JSON в аргументах тула — не паника. Агент валидирует сырой
+        // JSON до вызова; текст ошибки уходит в результат тула (модель видит
+        // его и может исправить аргументы на следующем шаге цикла).
+        let arg_error = match serde_json::from_str::<serde_json::Value>(&call.arguments) {
+            Ok(_) => None,
+            Err(e) => Some(format!("arguments: invalid json: {e}")),
+        };
         let mut attempts: usize = 0;
+        let mut last_error = arg_error.clone().unwrap_or_default();
         loop {
             if token.is_cancelled() {
                 return ToolResult {
@@ -211,28 +218,31 @@ impl Agent {
             }
             match tool.call(&call.arguments, token).await {
                 Ok(content) => {
-                    return ToolResult {
-                        tool_call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        content,
-                        is_error: false,
-                    }
-                }
-                Err(e) => {
-                    attempts = attempts.saturating_add(1);
-                    if attempts >= MAX_ARGUMENT_RETRIES {
-                        // R3: максимум 3 ретрая, дальше — текст ошибки в результат.
+                    if arg_error.is_none() {
+                        // R3: валидные аргументы и успех тула — результат как есть.
                         return ToolResult {
                             tool_call_id: call.id.clone(),
                             name: call.name.clone(),
-                            content: format!("tool error after {attempts} attempts: {e}"),
-                            is_error: true,
+                            content,
+                            is_error: false,
                         };
                     }
-                    // R3: текст ошибки уходит в следующий вызов тула (ретрай).
-                    continue;
+                    // R3: тул не заметил битый JSON — результат всё равно ошибка.
                 }
+                Err(e) => last_error = e.to_string(),
             }
+            attempts = attempts.saturating_add(1);
+            if attempts >= MAX_ARGUMENT_RETRIES {
+                // R3: максимум 3 ретрая, дальше — текст ошибки в результат.
+                let detail = arg_error.as_deref().unwrap_or(&last_error);
+                return ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: format!("tool error after {attempts} attempts: {detail}"),
+                    is_error: true,
+                };
+            }
+            // R3: ретрай с текстом ошибки (текст уйдёт в результат при отказе).
         }
     }
 }
@@ -272,7 +282,10 @@ mod tests {
             messages: &[Message],
             _token: &CancellationToken,
         ) -> anyhow::Result<StepResponse> {
-            let _ = self.history.lock().map(|mut h| h.extend(messages.iter().cloned()));
+            let _ = self
+                .history
+                .lock()
+                .map(|mut h| h.extend(messages.iter().cloned()));
             let mut steps = self.steps.lock().unwrap();
             if let Some(next) = steps.pop() {
                 let _ = self.last.lock().map(|mut l| *l = Some(next.clone()));
@@ -502,5 +515,56 @@ mod tests {
         let parsed: ToolResult = serde_json::from_str(&tool_msg.content).unwrap();
         assert!(parsed.is_error);
         assert!(parsed.content.contains("tool error after 3 attempts"));
+    }
+
+    #[tokio::test]
+    async fn agent_broken_json_arguments_yield_error_result_no_panic() {
+        // R3: битый JSON в аргументах тула — не паника и не успех. Агент сам
+        // валидирует JSON; текст ошибки («arguments: invalid json: ...»)
+        // уходит в результат тула с is_error, ретраи считаются до 3, цикл
+        // продолжается до финального текста (модель видит ошибку).
+        let tool = FakeTool::new("echo");
+        // Тул сам по себе не падает: без валидации агента он бы вернул Ok.
+        let model = FakeModel::new(vec![
+            StepResponse::Text("final after broken json".to_string()),
+            StepResponse::ToolCalls(vec![ToolCall {
+                id: "c1".to_string(),
+                name: "echo".to_string(),
+                arguments: "{x:1}".to_string(), // битый JSON
+            }]),
+        ]);
+        let agent = Agent::new(model.clone(), vec![tool.clone()]);
+        let token = CancellationToken::new();
+        let text = agent.run("broken json", &token).await.unwrap();
+        assert_eq!(text, "final after broken json");
+        assert_eq!(tool.call_count(), MAX_ARGUMENT_RETRIES);
+        let history = model.history();
+        let tool_msg = history.iter().find(|m| m.role == "tool").unwrap();
+        let parsed: ToolResult = serde_json::from_str(&tool_msg.content).unwrap();
+        assert!(parsed.is_error);
+        assert!(parsed.content.contains("arguments: invalid json"));
+        assert!(parsed.content.contains("tool error after 3 attempts"));
+    }
+
+    #[tokio::test]
+    async fn agent_broken_json_arguments_cancelled_no_panic() {
+        // R3: отмена во время ретраев по битым аргументам — чистый выход,
+        // не паника и не зависание.
+        let tool = FakeTool::new("echo");
+        let token = CancellationToken::new();
+        let model = FakeModel::new(vec![StepResponse::ToolCalls(vec![ToolCall {
+            id: "c1".to_string(),
+            name: "echo".to_string(),
+            arguments: "{x:1}".to_string(), // битый JSON
+        }])]);
+        let agent = Agent::new(model, vec![tool.clone()]);
+        token.cancel();
+        // Модель уже вернула вызов тула на первом шаге — отмена проверяется
+        // внутри цикла исполнения тула до первого вызова.
+        let err = agent
+            .run("cancel with broken json", &token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled));
     }
 }
