@@ -76,6 +76,8 @@ pub struct GigaChatProvider {
     client: reqwest::Client,
     cache: TokenCache,
     leeway_secs: u64,
+    model: String,
+    temperature: f64,
 }
 
 impl GigaChatProvider {
@@ -83,21 +85,55 @@ impl GigaChatProvider {
     /// соединение чистым `Err` за 120с — «не зависание» из R5/R8, не паника.
     const REQ_TIMEOUT_SECS: u64 = 120;
 
-    /// Собрать провайдера из `client_id` и `client_secret`.
+    /// Собрать провайдера из `client_id` и `client_secret` (модель по умолчанию
+    /// `GigaChat-Pro`, temperature 0.7, таймаут запроса 120с).
     pub fn new(client_id: &str, client_secret: &str) -> Self {
-        let basic_auth = base64_of(&format!("{client_id}:{client_secret}"));
         Self {
-            basic_auth,
+            basic_auth: base64_of(&format!("{client_id}:{client_secret}")),
             auth_endpoint: "https://ngw.devices.sberbank.ru:9443/api/v2/oauth".to_string(),
             api_endpoint: "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
                 .to_string(),
-            client: Client::builder()
-                .timeout(Duration::from_secs(Self::REQ_TIMEOUT_SECS))
-                .build()
-                .unwrap_or_else(|_| Client::new()),
+            client: Self::make_client(Self::REQ_TIMEOUT_SECS),
             cache: Arc::new(Mutex::new(None)),
             leeway_secs: 120,
+            model: "GigaChat-Pro".to_string(),
+            temperature: 0.7,
         }
+    }
+
+    /// Собрать провайдера из собранных настроек ([`crate::config::Config`]).
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self::new(&config.client_id, &config.client_secret)
+            .with_endpoints(&config.auth_endpoint, &config.api_endpoint)
+            .with_model(&config.model)
+            .with_temperature(config.temperature)
+            .with_leeway_secs(config.leeway_secs)
+            .with_timeout_secs(config.timeout_secs)
+    }
+
+    /// Имя модели в теле запроса (R1).
+    pub fn with_model(mut self, model: &str) -> Self {
+        self.model = model.to_string();
+        self
+    }
+
+    /// temperature в теле запроса (R1).
+    pub fn with_temperature(mut self, temperature: f64) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    /// Таймаут одного сетевого запроса (R1/R8): пересобирает внутренний клиент.
+    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.client = Self::make_client(secs);
+        self
+    }
+
+    fn make_client(timeout_secs: u64) -> Client {
+        Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .build()
+            .unwrap_or_else(|_| Client::new())
     }
 
     /// Переопределить эндпоинты (stage / тесты).
@@ -185,10 +221,10 @@ impl GigaChatProvider {
             return Err(ProviderError::Cancelled);
         }
         let body = json!({
-            "model": "GigaChat-Pro",
+            "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": true,
-            "temperature": 0.7,
+            "temperature": self.temperature,
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let client = self.client.clone();

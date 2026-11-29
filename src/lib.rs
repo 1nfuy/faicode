@@ -2,6 +2,8 @@
 //! (R4/R6), TUI (R7), headless-режим (R8). Один крейт, без workspace.
 
 pub mod agent;
+pub mod app;
+pub mod config;
 pub mod headless;
 pub mod provider;
 pub mod session;
@@ -43,6 +45,12 @@ pub use agent::{
 /// stdout плюс код возврата 0 / 1 / 3; `format_headless_error` — общий JSON
 /// сериализатор ошибок stdout (`{"error":"..."}`).
 pub use headless::{format_headless_error, run_headless, HeadlessOutput};
+
+/// TUI-приложение (R7 + живой агент): `run_app` запускает TUI-цикл с
+/// агентским запросом на провайдере из конфига; `Config` — настройки
+/// провайдера (env/файл/CLI, см. `config`).
+pub use app::run_app;
+pub use config::Config;
 
 /// Провайдер GigaChat (R1) и его типы — удобная точка входа для headless-кода.
 pub use provider::{GigaChatProvider, ProviderError, Result as ProviderResult, SseStream};

@@ -1,32 +1,60 @@
-//! fai — headless entry point (R8): JSON в stdout, коды возврата 0 / 1 / 3.
+//! fai — TUI-агент (R7) с headless-режимом (R8): JSON в stdout, коды возврата
+//! 0 / 1 / 3.
 //!
-//! Бинарник всегда работает в headless-режиме (R8): промпт из `--prompt` /
-//! позиционного аргумента / stdin, агентский цикл (R2/R3/R5) с инструментами
-//! (R6) и песочницей workspace (R4) поверх провайдера (R1). В stdout печатается
-//! ровно одна JSON-строка (`{"result":"..."}` / `{"error":"..."}`), процесс
-//! выходит с кодом 0 (успех) / 1 (ошибка) / 3 (отмена). TUI (R7) живёт в
-//! `crate::tui` и здесь не запускается.
+//! Основной режим — TUI (R7): три зоны (лог / ввод / статус), Rounded-рамки,
+//! цвета из theme, Ctrl-C восстанавливает терминал; ввод уходит в агентский
+//! цикл (R2/R3/R5) на провайдере (R1) с инструментами (R6) и песочницей
+//! workspace (R4). Headless (`--headless`) — промпт из `--prompt` /
+//! позиционного аргумента / stdin, в stdout ровно одна JSON-строка
+//! (`{"result":"..."}` / `{"error":"..."}`), коды 0 (успех) / 1 (ошибка) / 3
+//! (отмена). Настройки провайдера: CLI-флаги > env (`FAI_*`) > конфиг-файл
+//! (`--config`, `./fai.conf`, `~/.fai/config`) > дефолты.
 //!
-//! Никакого блокирующего IO в async: чтение stdin — tokio::io, Ctrl-C —
-//! tokio::signal. Никаких unwrap/expect.
+//! Никакого блокирующего IO в async: чтение stdin/конфига — tokio::fs/tokio::io,
+//! Ctrl-C — tokio::signal. Никаких unwrap/expect. Цвета — только src/theme.rs.
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fai::{format_headless_error, run_headless, HeadlessOutput};
+use fai::config::CliOverrides;
+use fai::{format_headless_error, run_app, run_headless, HeadlessOutput};
 use tokio_util::sync::CancellationToken;
 
 /// Имя бинарника для сообщений об ошибках разбора CLI (R8).
 const BIN_NAME: &str = "fai";
 
-/// Разобранные аргументы CLI headless-режима (R8).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// Разобранные аргументы CLI.
+#[derive(Debug, Default, Clone, PartialEq)]
 struct CliArgs {
-    /// Промпт: `--prompt TEXT` или позиционный аргумент, иначе stdin.
+    /// Headless-режим (R8): флаг (режим по умолчанию для bin-флоу).
+    headless: bool,
+    /// `--tui` — явный флаг TUI-режима (без эффекта, TUI и так по умолчанию).
+    tui: bool,
+    /// Промпт: `--prompt TEXT` или позиционный аргумент, иначе stdin (R8).
     prompt: Option<String>,
-    /// Корень песочницы (R4): `--workspace PATH` или текущий каталог.
+    /// Корень песочницы (R4): `--workspace PATH` (здесь; приоритет CLI).
     workspace: Option<PathBuf>,
+    /// Путь к конфиг-файлу настроек (провайдер и прочее).
+    config_file: Option<PathBuf>,
+    /// OAuth client_id (R1, приоритет CLI над env/файлом).
+    client_id: Option<String>,
+    /// OAuth client_secret (R1, приоритет CLI над env/файлом).
+    client_secret: Option<String>,
+    /// OAuth-эндпоинт (R1).
+    auth_endpoint: Option<String>,
+    /// API-эндпоинт chat/completions (R1).
+    api_endpoint: Option<String>,
+    /// Имя модели (R1).
+    model: Option<String>,
+    /// temperature (R1).
+    temperature: Option<f64>,
+    /// Таймаут сетевого запроса, сек (R1/R8).
+    timeout_secs: Option<u64>,
+    /// Запас обновления токена, сек (R1).
+    leeway_secs: Option<u64>,
+    /// Тема TUI: `light`/`dark`.
+    theme: Option<String>,
     /// Запрошена справка (R8: текст в stdout, код 0 — успех, не прогон).
     help: bool,
     /// Запрошена версия (R8: текст в stdout, код 0 — успех, не прогон).
@@ -41,6 +69,16 @@ fn parse_args() -> Result<CliArgs, String> {
     parse_tokens(&tokens)
 }
 
+/// Значение флага, требующего параметр (R8): чистый Err без паники.
+fn flag_value<'a>(
+    iter: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
+    flag: &str,
+) -> Result<String, String> {
+    iter.next()
+        .cloned()
+        .ok_or_else(|| format!("{BIN_NAME}: {flag} требует значение"))
+}
+
 /// Чистый разбор токенов CLI (R8) — без чтения процесса, тестируется.
 fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
@@ -50,6 +88,11 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
             "--headless" => {
                 // Headless — режим по умолчанию для bin; флаг принимается
                 // для совместимости и ничего не меняет.
+                args.headless = true;
+            }
+            "--tui" => {
+                // TUI — режим по умолчанию; флаг явный, поведение то же.
+                args.tui = true;
             }
             "--prompt" => {
                 let value = iter
@@ -63,6 +106,39 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
                     .ok_or_else(|| format!("{BIN_NAME}: --workspace требует путь"))?;
                 args.workspace = Some(PathBuf::from(value));
             }
+            "--config" => {
+                args.config_file = Some(PathBuf::from(flag_value(&mut iter, "--config")?));
+            }
+            "--client-id" => args.client_id = Some(flag_value(&mut iter, "--client-id")?),
+            "--client-secret" => {
+                args.client_secret = Some(flag_value(&mut iter, "--client-secret")?);
+            }
+            "--auth-endpoint" => {
+                args.auth_endpoint = Some(flag_value(&mut iter, "--auth-endpoint")?);
+            }
+            "--api-endpoint" => {
+                args.api_endpoint = Some(flag_value(&mut iter, "--api-endpoint")?);
+            }
+            "--model" => args.model = Some(flag_value(&mut iter, "--model")?),
+            "--temperature" => {
+                let raw = flag_value(&mut iter, "--temperature")?;
+                args.temperature = Some(raw.parse::<f64>().map_err(|_| {
+                    format!("{BIN_NAME}: --temperature требует число, получено {raw}")
+                })?);
+            }
+            "--timeout" => {
+                let raw = flag_value(&mut iter, "--timeout")?;
+                args.timeout_secs = Some(raw.parse::<u64>().map_err(|_| {
+                    format!("{BIN_NAME}: --timeout требует целое число секунд, получено {raw}")
+                })?);
+            }
+            "--leeway" => {
+                let raw = flag_value(&mut iter, "--leeway")?;
+                args.leeway_secs = Some(raw.parse::<u64>().map_err(|_| {
+                    format!("{BIN_NAME}: --leeway требует целое число секунд, получено {raw}")
+                })?);
+            }
+            "--theme" => args.theme = Some(flag_value(&mut iter, "--theme")?),
             "--help" | "-h" => args.help = true,
             "--version" | "-V" => args.version = true,
             other => {
@@ -80,6 +156,23 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
         }
     }
     Ok(args)
+}
+
+/// Переопределения CLI из разобранных аргументов для сборки конфига.
+fn cli_overrides(args: &CliArgs) -> CliOverrides {
+    CliOverrides {
+        client_id: args.client_id.clone(),
+        client_secret: args.client_secret.clone(),
+        auth_endpoint: args.auth_endpoint.clone(),
+        api_endpoint: args.api_endpoint.clone(),
+        model: args.model.clone(),
+        temperature: args.temperature,
+        timeout_secs: args.timeout_secs,
+        leeway_secs: args.leeway_secs,
+        workspace: args.workspace.clone(),
+        theme: args.theme.clone(),
+        config_file: args.config_file.clone(),
+    }
 }
 
 /// Прочитать промпт из stdin, если он не задан аргументом (R8): асинхронное
@@ -106,52 +199,11 @@ async fn read_prompt_from_stdin() -> String {
     }
 }
 
-/// Запустить headless-прогон (R8): возвращает одну JSON-строку для stdout и
-/// код возврата 0 / 1 / 3. Никогда не паникует и не зависает (лимит шагов R5
-/// ограничивает цикл даже при «зацикленной» модели; отмена через токен —
-/// чистый выход кодом 3).
-async fn run(args: CliArgs) -> HeadlessOutput {
-    if args.help {
-        // Справка — не прогон: текст в stdout, код 0 (R8: 0 — успех).
-        return HeadlessOutput {
-            json: format!(
-                "fai — headless-агент (R8)\n\
-                 использование: fai [--prompt ТЕКСТ] [--workspace ПУТЬ] [--headless] [--help] [--version]\n\
-                 stdout: одна JSON-строка {{\"result\":\"...\"}} / {{\"error\":\"...\"}}\n\
-                 коды возврата: 0 — успех, 1 — ошибка, 3 — отмена\n"
-            ),
-            code: 0,
-        };
-    }
-    if args.version {
-        return HeadlessOutput {
-            json: format!("fai {}\n", env!("CARGO_PKG_VERSION")),
-            code: 0,
-        };
-    }
-    let prompt = match args.prompt {
-        Some(p) => p,
-        None => read_prompt_from_stdin().await,
-    };
-    let workspace = match args.workspace {
-        Some(w) => w,
-        None => match std::env::current_dir() {
-            Ok(c) => c,
-            Err(e) => {
-                return HeadlessOutput {
-                    json: format_headless_error(&format!("workspace: {e}")),
-                    code: 1,
-                };
-            }
-        },
-    };
-    // R1: реальный провайдер внедряется в bin; без сети/без секретов шаг
-    // модели честно падает -> код 1 с {"error":"model: ..."}, не паника и
-    // не зависание (токен пуст, таймауты reqwest рвут запрос).
-    let model: Arc<dyn fai::agent::Model> = Arc::new(fai::GigaChatProvider::new(
-        &std::env::var("FAI_CLIENT_ID").unwrap_or_default(),
-        &std::env::var("FAI_CLIENT_SECRET").unwrap_or_default(),
-    ));
+/// Прочее headless-прогона (R8) — общий путь для `--headless`: конфиг уже
+/// собран (провайдер из настроек), workspace из конфига. Одна JSON-строка и
+/// код возврата 0 / 1 / 3, никогда не паника и не зависание.
+async fn run_headless_mode(config: &fai::config::Config, prompt: String) -> HeadlessOutput {
+    let model: Arc<dyn fai::agent::Model> = Arc::new(fai::GigaChatProvider::from_config(config));
     let token = CancellationToken::new();
     // Ctrl-C (R8, по аналогии с R7): отмена токена -> чистый выход кодом 3.
     // Сигнал не поддерживается/вне TTY — просто не срабатывает, не ошибка.
@@ -160,7 +212,7 @@ async fn run(args: CliArgs) -> HeadlessOutput {
         let _ = tokio::signal::ctrl_c().await;
         cancel_token.cancel();
     });
-    run_headless(model, &workspace, &prompt, &token).await
+    run_headless(model, &config.workspace, &prompt, &token).await
 }
 
 /// Напечатать результат headless-прогона (R8): ровно одна JSON-строка в stdout
@@ -197,9 +249,56 @@ async fn main() {
             std::process::exit(code);
         }
     };
-    let out = run(args).await;
-    let code = emit(&out);
-    std::process::exit(code);
+    if args.help {
+        // Справка — не прогон: текст в stdout, код 0 (R8: 0 — успех).
+        println!(
+            "fai — TUI-агент (R7) с headless-режимом (R8)\n\
+             использование: fai [--tui | --headless] [--prompt ТЕКСТ] [--workspace ПУТЬ]\n\
+                            [--config PATH] [--client-id ID] [--client-secret SECRET]\n\
+                            [--auth-endpoint URL] [--api-endpoint URL] [--model NAME]\n\
+                            [--temperature N] [--timeout SECS] [--leeway SECS] [--theme light|dark]\n\
+                            [--help] [--version]\n\
+             TUI по умолчанию; headless: stdout — одна JSON-строка {{\"result\":\"...\"}} / {{\"error\":\"...\"}}\n\
+             коды возврата: 0 — успех, 1 — ошибка, 3 — отмена\n"
+        );
+        std::process::exit(0);
+    }
+    if args.version {
+        println!("fai {}\n", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+
+    let overrides = cli_overrides(&args);
+    let config = match fai::config::Config::load(&overrides).await {
+        Ok(c) => c,
+        Err(message) => {
+            let out = HeadlessOutput {
+                json: format_headless_error(&format!("config: {message}")),
+                code: 1,
+            };
+            let code = emit(&out);
+            let _ = writeln!(std::io::stderr(), "{BIN_NAME}: config: {message}");
+            std::process::exit(code);
+        }
+    };
+
+    if args.headless {
+        // Headless (R8): промпт аргументом/stdin — как раньше; workspace из конфига.
+        let prompt = match args.prompt {
+            Some(p) => p,
+            None => read_prompt_from_stdin().await,
+        };
+        let out = run_headless_mode(&config, prompt).await;
+        let code = emit(&out);
+        std::process::exit(code);
+    }
+
+    // TUI по умолчанию (R7): живой агент в трёх зонах, Ctrl-C — отмена/выход.
+    if let Err(e) = run_app(&config, args.prompt).await {
+        let _ = writeln!(std::io::stderr(), "{BIN_NAME}: tui: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -249,6 +348,49 @@ mod tests {
         let err = parse_tokens(&["--workspace".to_string()]).unwrap_err();
         assert!(err.contains("--workspace требует путь"));
         // Флаги без значений не паникуют и не зависают — чистый Err.
+    }
+
+    #[test]
+    fn r8_parse_tokens_settings_flags_parse_without_panic() {
+        let args = parse_tokens(&[
+            "--tui".to_string(),
+            "--client-id".to_string(),
+            "cid".to_string(),
+            "--client-secret".to_string(),
+            "sec".to_string(),
+            "--auth-endpoint".to_string(),
+            "https://a".to_string(),
+            "--api-endpoint".to_string(),
+            "https://b".to_string(),
+            "--model".to_string(),
+            "GigaChat".to_string(),
+            "--temperature".to_string(),
+            "0.5".to_string(),
+            "--timeout".to_string(),
+            "60".to_string(),
+            "--leeway".to_string(),
+            "90".to_string(),
+            "--theme".to_string(),
+            "dark".to_string(),
+        ])
+        .unwrap();
+        assert!(args.tui);
+        assert_eq!(args.client_id, Some("cid".to_string()));
+        assert_eq!(args.client_secret, Some("sec".to_string()));
+        assert_eq!(args.model, Some("GigaChat".to_string()));
+        assert_eq!(args.temperature, Some(0.5));
+        assert_eq!(args.timeout_secs, Some(60));
+        assert_eq!(args.leeway_secs, Some(90));
+        assert_eq!(args.theme, Some("dark".to_string()));
+
+        let err = parse_tokens(&["--temperature".to_string(), "abc".to_string()]).unwrap_err();
+        assert!(err.contains("--temperature требует число"));
+        let err = parse_tokens(&["--timeout".to_string(), "abc".to_string()]).unwrap_err();
+        assert!(err.contains("--timeout требует целое число секунд"));
+        let err = parse_tokens(&["--leeway".to_string()]).unwrap_err();
+        assert!(err.contains("--leeway требует значение"));
+        let err = parse_tokens(&["--model".to_string()]).unwrap_err();
+        assert!(err.contains("--model требует значение"));
     }
 
     /// Собрать (актуальный) бинарник fai для bin-тестов R8.
@@ -379,5 +521,27 @@ mod tests {
             "R8: --version -> код 0 (успех, не прогон), stdout:\n{}",
             String::from_utf8_lossy(&version.stdout)
         );
+    }
+
+    /// Headless без промпта и без stdin (stdin null) — пустой промпт, не
+    /// паника: провайдер всё равно падает кодом 1 с одной JSON-строкой.
+    #[test]
+    fn r8_binary_headless_empty_prompt_exits_one_with_single_error_json_line() {
+        let output = run_fai_bin(&["--headless"], 240)
+            .expect("R8: бинарник fai не собрался/не запустился/завис (лимит 240с)");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "R8: пустой промпт без сети -> код 1 (только 0/1/3), stdout:\n{stdout}"
+        );
+        assert_eq!(
+            stdout.lines().count(),
+            1,
+            "R8: stdout — ровно одна строка, получено:\n{stdout}"
+        );
+        let _parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
+            panic!("R8: stdout — одна валидная JSON-строка, получено:\n{stdout}")
+        });
     }
 }
