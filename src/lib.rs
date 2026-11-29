@@ -4,6 +4,6 @@
 pub mod agent;
 pub mod provider;
 pub mod session;
+pub mod theme;
 pub mod tools;
 pub mod tui;
-pub mod theme;

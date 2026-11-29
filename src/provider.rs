@@ -83,7 +83,8 @@ impl GigaChatProvider {
         Self {
             basic_auth,
             auth_endpoint: "https://ngw.devices.sberbank.ru:9443/api/v2/oauth".to_string(),
-            api_endpoint: "https://gigachat.devices.sberbank.ru/api/v1/chat/completions".to_string(),
+            api_endpoint: "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
+                .to_string(),
             client: reqwest::Client::new(),
             cache: Arc::new(Mutex::new(None)),
             leeway_secs: 120,
@@ -153,7 +154,9 @@ impl GigaChatProvider {
             let exp = parsed
                 .expires_at
                 .unwrap_or_else(|| unix_secs().unwrap_or(0).saturating_add(1800));
-            let _ = cache.lock().map(|mut c| *c = Some((parsed.access_token.clone(), exp)));
+            let _ = cache
+                .lock()
+                .map(|mut c| *c = Some((parsed.access_token.clone(), exp)));
             Ok(parsed.access_token)
         })
         .await
@@ -168,11 +171,7 @@ impl GigaChatProvider {
     /// отдельным куском. `[DONE]`, конец ответа и дроп потребителя закрывают
     /// канал чистым `None`; отмена `token` даёт `Err(Cancelled)` последним
     /// элементом — чистый выход, не зависание. Сеть — только async reqwest.
-    pub fn stream_text(
-        &self,
-        prompt: &str,
-        token: &CancellationToken,
-    ) -> Result<SseStream> {
+    pub fn stream_text(&self, prompt: &str, token: &CancellationToken) -> Result<SseStream> {
         if token.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
@@ -342,8 +341,16 @@ fn base64_of(s: &str) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(ALPHABET[(n >> 18) as usize & 63] as char);
         out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if i + 1 < bytes.len() { ALPHABET[(n >> 6) as usize & 63] } else { b'=' } as char);
-        out.push(if i + 2 < bytes.len() { ALPHABET[n as usize & 63] } else { b'=' } as char);
+        out.push(if i + 1 < bytes.len() {
+            ALPHABET[(n >> 6) as usize & 63]
+        } else {
+            b'='
+        } as char);
+        out.push(if i + 2 < bytes.len() {
+            ALPHABET[n as usize & 63]
+        } else {
+            b'='
+        } as char);
         i += 3;
     }
     out
@@ -395,6 +402,9 @@ mod tests {
         let p = GigaChatProvider::new("cid", "csecret");
         let token = CancellationToken::new();
         token.cancel();
-        assert!(matches!(p.stream_text("hi", &token), Err(ProviderError::Cancelled)));
+        assert!(matches!(
+            p.stream_text("hi", &token),
+            Err(ProviderError::Cancelled)
+        ));
     }
 }

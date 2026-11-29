@@ -1,8 +1,8 @@
 mod agent;
 mod provider;
 mod session;
+mod theme;
 mod tools;
 mod tui;
-mod theme;
 
 fn main() {}
