@@ -25,7 +25,8 @@ pub use crate::agent::Tool;
 /// Отказ песочницы (R4): путь вне workspace.
 pub const REFUSED_OUTSIDE: &str = "refused (отказ): access denied - path outside workspace";
 /// Отказ песочницы (R4): симлинк наружу.
-pub const REFUSED_SYMLINK: &str = "refused (отказ): access denied - symlink points outside workspace";
+pub const REFUSED_SYMLINK: &str =
+    "refused (отказ): access denied - symlink points outside workspace";
 
 /// Ошибки инструментов (R4/R6): чистый выход текстом, не паника.
 #[derive(Debug, thiserror::Error)]
@@ -166,7 +167,9 @@ pub struct ReadTool {
 
 impl ReadTool {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        Self { workspace: workspace_root(&workspace.into()) }
+        Self {
+            workspace: workspace_root(&workspace.into()),
+        }
     }
 }
 
@@ -176,16 +179,12 @@ impl Tool for ReadTool {
         "read"
     }
 
-    async fn call(
-        &self,
-        arguments: &str,
-        token: &CancellationToken,
-    ) -> anyhow::Result<String> {
+    async fn call(&self, arguments: &str, token: &CancellationToken) -> anyhow::Result<String> {
         require_not_cancelled(token)?;
-        let args: ReadArgs = parse_args(arguments)
-            .map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
-        let path = resolve_within(&self.workspace, &args.path)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let args: ReadArgs =
+            parse_args(arguments).map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
+        let path =
+            resolve_within(&self.workspace, &args.path).map_err(|e| anyhow::anyhow!("{e}"))?;
         if !path.exists() {
             anyhow::bail!(ToolError::NotFound(path));
         }
@@ -217,7 +216,9 @@ pub struct WriteTool {
 
 impl WriteTool {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        Self { workspace: workspace_root(&workspace.into()) }
+        Self {
+            workspace: workspace_root(&workspace.into()),
+        }
     }
 }
 
@@ -227,16 +228,12 @@ impl Tool for WriteTool {
         "write"
     }
 
-    async fn call(
-        &self,
-        arguments: &str,
-        token: &CancellationToken,
-    ) -> anyhow::Result<String> {
+    async fn call(&self, arguments: &str, token: &CancellationToken) -> anyhow::Result<String> {
         require_not_cancelled(token)?;
-        let args: WriteArgs = parse_args(arguments)
-            .map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
-        let path = resolve_within(&self.workspace, &args.path)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let args: WriteArgs =
+            parse_args(arguments).map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
+        let path =
+            resolve_within(&self.workspace, &args.path).map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -268,7 +265,9 @@ pub struct ListTool {
 
 impl ListTool {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        Self { workspace: workspace_root(&workspace.into()) }
+        Self {
+            workspace: workspace_root(&workspace.into()),
+        }
     }
 }
 
@@ -278,18 +277,13 @@ impl Tool for ListTool {
         "list"
     }
 
-    async fn call(
-        &self,
-        arguments: &str,
-        token: &CancellationToken,
-    ) -> anyhow::Result<String> {
+    async fn call(&self, arguments: &str, token: &CancellationToken) -> anyhow::Result<String> {
         require_not_cancelled(token)?;
-        let args: ListArgs = parse_args(arguments)
-            .map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
+        let args: ListArgs =
+            parse_args(arguments).map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
         let target = match args.path.as_deref() {
             Some("") | None => self.workspace.clone(),
-            Some(p) => resolve_within(&self.workspace, p)
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            Some(p) => resolve_within(&self.workspace, p).map_err(|e| anyhow::anyhow!("{e}"))?,
         };
         if !target.exists() {
             anyhow::bail!(ToolError::NotFound(target));
@@ -303,7 +297,11 @@ impl Tool for ListTool {
         let mut names: Vec<String> = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let kind = if entry.file_type().await?.is_dir() { "dir" } else { "file" };
+            let kind = if entry.file_type().await?.is_dir() {
+                "dir"
+            } else {
+                "file"
+            };
             names.push(format!(r#"{{"name":"{name}","type":"{kind}"}}"#));
         }
         names.sort();
@@ -330,7 +328,9 @@ pub struct BashTool {
 
 impl BashTool {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        Self { workspace: workspace_root(&workspace.into()) }
+        Self {
+            workspace: workspace_root(&workspace.into()),
+        }
     }
 }
 
@@ -340,18 +340,14 @@ impl Tool for BashTool {
         "bash"
     }
 
-    async fn call(
-        &self,
-        arguments: &str,
-        token: &CancellationToken,
-    ) -> anyhow::Result<String> {
+    async fn call(&self, arguments: &str, token: &CancellationToken) -> anyhow::Result<String> {
         require_not_cancelled(token)?;
-        let args: BashArgs = parse_args(arguments)
-            .map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
-        let command =
-            args.command.filter(|c| !c.trim().is_empty()).ok_or_else(|| {
-                anyhow::anyhow!(ToolError::MissingField("command".to_string()))
-            })?;
+        let args: BashArgs =
+            parse_args(arguments).map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
+        let command = args
+            .command
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!(ToolError::MissingField("command".to_string())))?;
         let mut cmd = new_shell_command(&command);
         cmd.current_dir(&self.workspace);
         let output = cmd
@@ -399,7 +395,9 @@ pub struct Tools {
 
 impl Tools {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        Self { workspace: workspace_root(&workspace.into()) }
+        Self {
+            workspace: workspace_root(&workspace.into()),
+        }
     }
 
     /// Корень workspace, относительно которого проверяются пути (R4).
@@ -409,28 +407,31 @@ impl Tools {
 
     /// Все инструменты (R6) в одном наборе для `Agent::tools`.
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![
-            self.read(),
-            self.write(),
-            self.list(),
-            self.bash(),
-        ]
+        vec![self.read(), self.write(), self.list(), self.bash()]
     }
 
     pub fn read(&self) -> Arc<dyn Tool> {
-        Arc::new(ReadTool { workspace: self.workspace.clone() })
+        Arc::new(ReadTool {
+            workspace: self.workspace.clone(),
+        })
     }
 
     pub fn write(&self) -> Arc<dyn Tool> {
-        Arc::new(WriteTool { workspace: self.workspace.clone() })
+        Arc::new(WriteTool {
+            workspace: self.workspace.clone(),
+        })
     }
 
     pub fn list(&self) -> Arc<dyn Tool> {
-        Arc::new(ListTool { workspace: self.workspace.clone() })
+        Arc::new(ListTool {
+            workspace: self.workspace.clone(),
+        })
     }
 
     pub fn bash(&self) -> Arc<dyn Tool> {
-        Arc::new(BashTool { workspace: self.workspace.clone() })
+        Arc::new(BashTool {
+            workspace: self.workspace.clone(),
+        })
     }
 }
 
@@ -512,14 +513,21 @@ mod tests {
         let ws = temp_workspace();
         let tool = ReadTool::new(&ws);
         let token = CancellationToken::new();
-        let outside = if cfg!(windows) { "C:/Windows/System32" } else { "/etc/passwd" };
+        let outside = if cfg!(windows) {
+            "C:/Windows/System32"
+        } else {
+            "/etc/passwd"
+        };
         let err = tool
             .call(&format!(r#"{{"path":"{outside}"}}"#), &token)
             .await
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("refused"), "refusal expected: {msg}");
-        assert!(msg.contains("outside workspace"), "outside wording expected: {msg}");
+        assert!(
+            msg.contains("outside workspace"),
+            "outside wording expected: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -558,9 +566,15 @@ mod tests {
         let Some(()) = made else { return };
         let tool = ReadTool::new(&ws);
         let token = CancellationToken::new();
-        let err = tool.call(r#"{"path":"link-out"}"#, &token).await.unwrap_err();
+        let err = tool
+            .call(r#"{"path":"link-out"}"#, &token)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("refused"), "symlink escape should be refused: {msg}");
+        assert!(
+            msg.contains("refused"),
+            "symlink escape should be refused: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -570,7 +584,10 @@ mod tests {
         let tool = ReadTool::new(&ws);
         let token = CancellationToken::new();
         let arg = serde_json::to_string(&file.display().to_string()).unwrap();
-        let text = tool.call(&format!(r#"{{"path":{arg}}}"#), &token).await.unwrap();
+        let text = tool
+            .call(&format!(r#"{{"path":{arg}}}"#), &token)
+            .await
+            .unwrap();
         assert_eq!(text, "hello fai");
     }
 
@@ -580,7 +597,10 @@ mod tests {
         let tool = WriteTool::new(&ws);
         let token = CancellationToken::new();
         let result = tool
-            .call(r#"{"path":"sub/nested/created.txt","content":"ok"}"#, &token)
+            .call(
+                r#"{"path":"sub/nested/created.txt","content":"ok"}"#,
+                &token,
+            )
             .await
             .unwrap();
         assert!(result.contains("wrote"));
@@ -644,7 +664,10 @@ mod tests {
         let tool = BashTool::new(&ws);
         let token = CancellationToken::new();
         token.cancel();
-        let err = tool.call(r#"{"command":"echo no"}"#, &token).await.unwrap_err();
+        let err = tool
+            .call(r#"{"command":"echo no"}"#, &token)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("cancelled"));
     }
 

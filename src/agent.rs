@@ -484,7 +484,10 @@ mod tests {
             agent.run("loop forever", &token),
         )
         .await;
-        assert!(res.is_ok(), "R5: агент завис вместо чистого выхода по лимиту шагов");
+        assert!(
+            res.is_ok(),
+            "R5: агент завис вместо чистого выхода по лимиту шагов"
+        );
         let err = res.unwrap().unwrap_err();
         assert!(matches!(err, AgentError::MaxSteps(40)));
         assert_eq!(*model.0.lock().unwrap(), MAX_AGENT_STEPS);
