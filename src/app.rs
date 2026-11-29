@@ -1,9 +1,11 @@
 //! TUI-приложение (R7 + агент вживую): основной режим бинарника `faicode`.
 //!
 //! Три зоны (лог / ввод / статус) с Rounded-рамками, цвета из theme; ввод
-//! печатных символов, Backspace/Enter/Esc, Ctrl-C (отмена работающего запроса
-//! или выход в простое), Ctrl-T (циклическое переключение тем), Ctrl-L
-//! (очистить лог), Ctrl-U (очистить ввод). Запрос уходит в агентский цикл R2/R3/R5 на
+//! печатных символов в позицию курсора, стрелки Left/Right и Home/End,
+//! Backspace/Delete, Enter/Esc, Ctrl-P/Ctrl-N (история отправленных промптов),
+//! Ctrl-C (отмена работающего запроса или выход в простое), Ctrl-T
+//! (циклическое переключение тем), Ctrl-L (очистить лог), Ctrl-U (очистить
+//! ввод). Запрос уходит в агентский цикл R2/R3/R5 на
 //! провайдере R1 с инструментами R6 и песочницей workspace R4; ответ
 //! дописывается в лог. История диалога переживает запросы (Session, R2/R7),
 //! каждый следующий промпт уходит вместе с предыдущими ходами.
@@ -39,6 +41,8 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const TICK: Duration = Duration::from_millis(120);
 /// Предел длины ввода (в символах, не байтах).
 const MAX_INPUT_CHARS: usize = 512;
+/// Сколько отправленных промптов помнит Ctrl-P / Ctrl-N.
+const MAX_PROMPT_HISTORY: usize = 100;
 
 /// Готовый ответ агента вместе с историей диалога после прогона.
 #[derive(Debug, Clone)]
@@ -83,6 +87,14 @@ async fn run_agent_request(
 struct UiState {
     log: Vec<String>,
     input: String,
+    /// Позиция курсора ввода в символах (не байтах), 0..=длина.
+    cursor: usize,
+    /// Отправленные промпты в порядке «старые → новые» (Ctrl-P / Ctrl-N).
+    history: Vec<String>,
+    /// Позиция в истории, пока идёт листание; `None` — обычный ввод.
+    history_pos: Option<usize>,
+    /// Текст, набранный до входа в историю: возвращается за её концом.
+    draft: String,
     status: String,
     running: bool,
     token: Option<CancellationToken>,
@@ -104,6 +116,10 @@ impl UiState {
         Self {
             log,
             input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_pos: None,
+            draft: String::new(),
             status: idle_status(config),
             running: false,
             token: None,
@@ -115,6 +131,129 @@ impl UiState {
         }
     }
 
+    /// Байтовое смещение символа `char_idx` (для вставки/удаления в UTF-8).
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.input
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.input.len())
+    }
+
+    /// Заменить ввод целиком и поставить курсор в конец.
+    fn set_input(&mut self, text: String) {
+        self.input = text;
+        self.cursor = self.input.chars().count();
+    }
+
+    /// Очистить ввод и выйти из листания истории (Ctrl-U, отправка).
+    fn reset_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.history_pos = None;
+        self.draft.clear();
+    }
+
+    /// Вставить символ в позицию курсора (не длиннее `MAX_INPUT_CHARS`).
+    fn insert_char(&mut self, c: char) {
+        if self.input.chars().count() >= MAX_INPUT_CHARS {
+            return;
+        }
+        let at = self.byte_index(self.cursor);
+        self.input.insert(at, c);
+        self.cursor += 1;
+        self.history_pos = None;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let at = self.byte_index(self.cursor - 1);
+        self.input.remove(at);
+        self.cursor -= 1;
+        self.history_pos = None;
+    }
+
+    /// Delete: удалить символ под курсором.
+    fn delete_forward(&mut self) {
+        if self.cursor >= self.input.chars().count() {
+            return;
+        }
+        let at = self.byte_index(self.cursor);
+        self.input.remove(at);
+        self.history_pos = None;
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.input.chars().count() {
+            self.cursor += 1;
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.input.chars().count();
+    }
+
+    /// Запомнить отправленный промпт (повтор подряд не дублируется).
+    fn record_prompt(&mut self, prompt: &str) {
+        if prompt.is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(prompt) {
+            self.history.push(prompt.to_string());
+            if self.history.len() > MAX_PROMPT_HISTORY {
+                self.history.remove(0);
+            }
+        }
+        self.history_pos = None;
+        self.draft.clear();
+    }
+
+    /// Ctrl-P: предыдущий промпт; текущий ввод сохраняется как черновик.
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        match self.history_pos {
+            None => {
+                self.draft = self.input.clone();
+                let idx = self.history.len() - 1;
+                self.history_pos = Some(idx);
+                self.set_input(self.history[idx].clone());
+            }
+            Some(0) => {}
+            Some(idx) => {
+                self.history_pos = Some(idx - 1);
+                self.set_input(self.history[idx - 1].clone());
+            }
+        }
+    }
+
+    /// Ctrl-N: следующий промпт; за концом истории возвращается черновик.
+    fn history_next(&mut self) {
+        match self.history_pos {
+            None => {}
+            Some(idx) if idx + 1 < self.history.len() => {
+                self.history_pos = Some(idx + 1);
+                self.set_input(self.history[idx + 1].clone());
+            }
+            Some(_) => {
+                self.history_pos = None;
+                let draft = std::mem::take(&mut self.draft);
+                self.set_input(draft);
+            }
+        }
+    }
+
     /// Отправить введённый текст в агент. Возвращает `false`, если промпт
     /// пуст или запрос уже идёт (ввод тогда не очищаем).
     fn submit(&mut self, prompt: &str, config: &Config, tx: &UnboundedSender<AppEvent>) -> bool {
@@ -123,6 +262,7 @@ impl UiState {
             return false;
         }
         self.log.push(format!("▸ {prompt}"));
+        self.record_prompt(prompt);
         self.status = "request to model…".to_string();
         self.running = true;
         self.started = Some(Instant::now());
@@ -247,24 +387,50 @@ fn handle_key(
             false
         }
         KeyCode::Char('u') if ctrl => {
-            state.input.clear();
+            state.reset_input();
             state.status = "input cleared".to_string();
             false
         }
+        KeyCode::Char('p') if ctrl => {
+            state.history_prev();
+            false
+        }
+        KeyCode::Char('n') if ctrl => {
+            state.history_next();
+            false
+        }
         KeyCode::Char(c) => {
-            if state.input.chars().count() < MAX_INPUT_CHARS {
-                state.input.push(c);
-            }
+            state.insert_char(c);
             false
         }
         KeyCode::Backspace => {
-            state.input.pop();
+            state.backspace();
+            false
+        }
+        KeyCode::Delete => {
+            state.delete_forward();
+            false
+        }
+        KeyCode::Left => {
+            state.move_left();
+            false
+        }
+        KeyCode::Right => {
+            state.move_right();
+            false
+        }
+        KeyCode::Home => {
+            state.move_home();
+            false
+        }
+        KeyCode::End => {
+            state.move_end();
             false
         }
         KeyCode::Enter => {
             let prompt = state.input.clone();
             if state.submit(&prompt, config, tx) {
-                state.input.clear();
+                state.reset_input();
             }
             false
         }
@@ -360,6 +526,7 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
                     &theme,
                     &state.log,
                     &state.input,
+                    state.cursor,
                     &status_line,
                 );
             })
@@ -450,6 +617,107 @@ mod tests {
             );
         }
         assert_eq!(state.input.chars().count(), MAX_INPUT_CHARS);
+    }
+
+    fn press(state: &mut UiState, code: KeyCode, modifiers: KeyModifiers) {
+        let cfg = Config::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut theme = tui::theme();
+        handle_key(
+            &KeyEvent::new(code, modifiers),
+            state,
+            &mut theme,
+            &cfg,
+            &tx,
+        );
+    }
+
+    #[test]
+    fn cursor_editing_inserts_and_deletes_at_the_cursor() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        for c in "helo".chars() {
+            press(&mut state, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        assert_eq!(state.input, "helo");
+        assert_eq!(state.cursor, 4);
+
+        // Home → курсор в начале, Right дважды → после "he".
+        press(&mut state, KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(state.cursor, 0);
+        press(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(state.cursor, 2);
+        press(&mut state, KeyCode::Char('l'), KeyModifiers::NONE);
+        assert_eq!(state.input, "hello");
+        assert_eq!(state.cursor, 3);
+
+        // Delete удаляет символ под курсором, Backspace — перед курсором.
+        press(&mut state, KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(state.input, "helo");
+        press(&mut state, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(state.input, "heo");
+        assert_eq!(state.cursor, 2);
+
+        press(&mut state, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(state.cursor, 3);
+    }
+
+    #[test]
+    fn cursor_editing_handles_multibyte_chars() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        for c in "яя".chars() {
+            press(&mut state, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut state, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut state, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(state.input, "я");
+        press(&mut state, KeyCode::Delete, KeyModifiers::NONE);
+        assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn prompt_history_navigates_with_draft_restore() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        state.record_prompt("one");
+        state.record_prompt("two");
+        state.record_prompt("two"); // повтор подряд не дублируется
+        assert_eq!(state.history, vec!["one".to_string(), "two".to_string()]);
+
+        state.set_input("draft".to_string());
+        press(&mut state, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(state.input, "two");
+        press(&mut state, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(state.input, "one");
+        press(&mut state, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(state.input, "one", "раньше первого промпта не уйти");
+
+        press(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert_eq!(state.input, "two");
+        press(&mut state, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert_eq!(state.input, "draft");
+        assert_eq!(state.history_pos, None);
+    }
+
+    #[test]
+    fn prompt_history_is_bounded_and_skips_edits_after_recall() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        for i in 0..(MAX_PROMPT_HISTORY + 5) {
+            state.record_prompt(&format!("p{i}"));
+        }
+        assert_eq!(state.history.len(), MAX_PROMPT_HISTORY);
+        assert_eq!(state.history.first().map(String::as_str), Some("p5"));
+
+        // Правка после Ctrl-P выходит из листания, ввод остаётся правкой.
+        press(&mut state, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert!(state.history_pos.is_some());
+        press(&mut state, KeyCode::Char('!'), KeyModifiers::NONE);
+        assert_eq!(state.history_pos, None);
+        assert!(state.input.ends_with('!'));
     }
 
     #[test]

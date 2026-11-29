@@ -158,8 +158,10 @@ Keys:
 
 | Key | Action |
 |---|---|
-| printable characters | insert into the input zone |
-| Backspace | delete the last character |
+| printable characters | insert at the cursor |
+| Left / Right / Home / End | move the input cursor |
+| Backspace / Delete | delete the character before / under the cursor |
+| Ctrl-P / Ctrl-N | recall the previous / next submitted prompt (readline-style) |
 | Enter | send the prompt to the agent loop |
 | Esc | quit when idle (ignored while a request is running) |
 | Ctrl-C | cancel the running request; quit when idle — the terminal is restored in both cases |

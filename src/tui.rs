@@ -523,18 +523,32 @@ pub fn wrap_log_line(line: &str, width: u16) -> Vec<String> {
         .collect()
 }
 
-/// Позиция курсора в поле ввода (R7): одна видимая строка, курсор после
-/// набранного текста, но не дальше правого края зоны. `None`, если места нет.
-pub fn input_cursor(zones: &Zones, input: &str) -> Option<(u16, u16)> {
+/// Видимое окно ввода для одной строки: текст, который помещается в `width`
+/// колонок, и столбец курсора внутри окна. Когда курсор уходит за правый
+/// край, окно сдвигается вправо, чтобы курсор оставался видимым.
+pub fn input_window(input: &str, cursor: usize, width: u16) -> (String, u16) {
+    let width = width as usize;
+    if width == 0 {
+        return (String::new(), 0);
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let start = cursor.saturating_sub(width - 1);
+    let end = (start + width).min(chars.len());
+    let visible: String = chars[start..end].iter().collect();
+    (visible, (cursor - start) as u16)
+}
+
+/// Позиция курсора в поле ввода (R7): одна видимая строка, курсор стоит на
+/// своей позиции в тексте (с учётом горизонтального сдвига окна) и не выходит
+/// за правый край зоны. `None`, если места нет.
+pub fn input_cursor(zones: &Zones, input: &str, cursor: usize) -> Option<(u16, u16)> {
     let inner = zone_inner(zones.input);
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
-    let typed = input.chars().count() as u16;
-    let x = inner
-        .x
-        .saturating_add(typed.min(inner.width.saturating_sub(1)));
-    Some((x, inner.y))
+    let (_, offset) = input_window(input, cursor, inner.width);
+    Some((inner.x.saturating_add(offset), inner.y))
 }
 
 /// Отрисовать кадр (R7): три зоны (лог / ввод / статус), Rounded-рамки, цвета
@@ -551,6 +565,7 @@ pub fn draw(
     theme: &Theme,
     log: &[String],
     input: &str,
+    cursor: usize,
     status: &str,
 ) {
     // Залить весь кадр фоном темы до виджетов (ratatui: Buffer::set_style на
@@ -581,22 +596,21 @@ pub fn draw(
     );
 
     // Ввод: набранный текст акцентом; пустое поле — приглушённая подсказка.
+    // Длинный текст показывается окном, сдвинутым к курсору.
     let (input_text, input_style) = if input.is_empty() {
         (
             INPUT_PLACEHOLDER.to_string(),
             Style::default().fg(theme.muted).bg(theme.bg),
         )
     } else {
-        (
-            input.to_string(),
-            Style::default().fg(theme.emphasis).bg(theme.bg),
-        )
+        let (visible, _) = input_window(input, cursor, zone_inner(zones.input).width);
+        (visible, Style::default().fg(theme.emphasis).bg(theme.bg))
     };
     let input_paragraph = Paragraph::new(Text::raw(input_text))
         .block(zone_block("input", theme))
         .style(input_style);
     frame.render_widget(input_paragraph, zones.input);
-    if let Some((x, y)) = input_cursor(zones, input) {
+    if let Some((x, y)) = input_cursor(zones, input, cursor) {
         frame.set_cursor_position((x, y));
     }
 
@@ -796,7 +810,10 @@ pub fn run(
         }
         let zones = layout(size);
         if rat_terminal
-            .draw(|frame| draw(frame, &zones, &theme, &log, &input, &status))
+            .draw(|frame| {
+                let cursor = input.chars().count();
+                draw(frame, &zones, &theme, &log, &input, cursor, &status)
+            })
             .is_err()
         {
             break;
@@ -994,7 +1011,7 @@ mod tests {
             "первая строка лога".to_string(),
             "вторая строка".to_string(),
         ];
-        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "ввод", "готово"));
+        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "ввод", 4, "готово"));
         let buffer = rat_terminal.backend().buffer();
         let has = |glyph: &str| buffer.content().iter().any(|cell| cell.symbol() == glyph);
         assert!(has("╭"), "в буфере должны быть символы скруглённой рамки");
@@ -1016,7 +1033,7 @@ mod tests {
         let theme = theme();
         // Больше строк, чем помещается во внутреннюю область лога (12-6-2=4).
         let log: Vec<String> = (0..20).map(|i| format!("line-{i:02}")).collect();
-        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "", "ok"));
+        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "", 0, "ok"));
         let buffer = rat_terminal.backend().buffer();
         let screen: String = buffer.content().iter().map(|c| c.symbol()).collect();
         assert!(
@@ -1032,15 +1049,52 @@ mod tests {
     #[test]
     fn r7_input_cursor_tracks_typed_text_and_stays_inside_zone() {
         let zones = layout(Rect::new(0, 0, 40, 10));
-        let (x, y) = input_cursor(&zones, "abc").unwrap();
+        let (x, y) = input_cursor(&zones, "abc", 3).unwrap();
         assert_eq!(y, zones.input.y + 1);
         assert_eq!(x, zones.input.x + 1 + 3);
+        // Курсор в середине текста стоит на своей позиции.
+        let (x, _) = input_cursor(&zones, "abcd", 1).unwrap();
+        assert_eq!(x, zones.input.x + 1 + 1);
         // Длинный ввод не выводит курсор за правый край внутренней области.
         let long = "x".repeat(500);
-        let (x, _) = input_cursor(&zones, &long).unwrap();
+        let (x, _) = input_cursor(&zones, &long, 500).unwrap();
         assert_eq!(x, zones.input.x + 40 - 2);
         // Нет места — нет курсора, без паники.
-        assert!(input_cursor(&layout(Rect::new(0, 0, 2, 2)), "").is_none());
+        assert!(input_cursor(&layout(Rect::new(0, 0, 2, 2)), "", 0).is_none());
+    }
+
+    #[test]
+    fn r7_input_window_follows_the_cursor() {
+        // Короткий текст виден целиком.
+        assert_eq!(input_window("abc", 3, 10), ("abc".to_string(), 3));
+        // Длинный текст прокручивается окном, курсор у правого края.
+        let long = "abcdefghij";
+        assert_eq!(input_window(long, 9, 5), ("fghij".to_string(), 4));
+        // Курсор в начале — окно с начала строки.
+        assert_eq!(input_window(long, 0, 5), ("abcde".to_string(), 0));
+        // Нулевая ширина — пустое окно, без паники.
+        assert_eq!(input_window(long, 3, 0), (String::new(), 0));
+    }
+
+    #[test]
+    fn r7_draw_renders_scrolled_input_window() {
+        let backend = ratatui::backend::TestBackend::new(20, 10);
+        let mut rat_terminal = RatTerminal::new(backend).unwrap();
+        let zones = layout(Rect::new(0, 0, 20, 10));
+        let theme = theme();
+        let log: Vec<String> = Vec::new();
+        let input = "0123456789abcdefghij";
+        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, input, 20, "ok"));
+        let screen: String = rat_terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        // В зоне ввода видно окончание строки, а не её начало.
+        assert!(screen.contains("ghij"), "окно ввода сдвинуто к курсору");
+        assert!(!screen.contains("0123"), "начало строки прокручено");
     }
 
     #[test]
