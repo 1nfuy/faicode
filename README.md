@@ -412,7 +412,7 @@ Common build commands:
 |---|---|---|
 | debug build | `cargo build` | `target/debug/faicode` |
 | optimized build | `cargo build --release` | `target/release/faicode` |
-| everything (CI) | `cargo build --all-targets` | binary, lib and test artifacts |
+| everything | `cargo build --all-targets` | binary, lib and test artifacts |
 | run in place | `cargo run -- --headless "hi"` | runs the debug build with CLI flags |
 | install | `cargo install --path .` | `faicode` in `~/.cargo/bin` |
 
@@ -427,21 +427,19 @@ Project principles (`AGENTS.md`): one requirement at a time, `cargo test` green
 is “done”, no `unwrap`/`expect` outside tests, no blocking IO in async, colors
 only in `src/theme.rs`, cancellation through `CancellationToken`.
 
-## CI and publishing
+## Checks and publishing
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo fmt --check`,
-`cargo build --all-targets` and `cargo test` on Ubuntu and Windows for pushes
-and pull requests.
+There is no CI workflow for now. Run the same checks locally before pushing:
 
-The header badges are static so they never render broken. After pushing to
-GitHub, replace the test badge with the live Actions badge for your repository:
-
-```markdown
-[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+```sh
+cargo fmt --check
+cargo build --all-targets
+cargo test
 ```
 
-After `cargo publish`, add the canonical crates.io and docs.rs badges to the
-header.
+A CI and release workflow will be added together with the release pipeline.
+Until then the header badges are static, so they never render broken. After
+`cargo publish`, add the canonical crates.io and docs.rs badges to the header.
 
 ## License
 

@@ -4,7 +4,7 @@
 
 <p>
   <!-- состояние -->
-  <a href="https://github.com/OWNER/REPO/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-cargo%20test-brightgreen?logo=githubactions&label=CI" alt="CI: cargo test"></a>
+  <img src="https://img.shields.io/badge/checks-cargo%20test-brightgreen" alt="checks: cargo test">
   <img src="https://img.shields.io/badge/status-active-brightgreen" alt="status: active">
   <!-- публикация (загорятся после push/publish) -->
   <a href="https://crates.io/crates/faicode"><img src="https://img.shields.io/crates/v/faicode" alt="crates.io version"></a>
@@ -131,13 +131,13 @@ Rust, работают все стандартные сборки cargo:
 |---|---|---|
 | debug-сборка | `cargo build` | `target/debug/faicode` (по умолчанию) |
 | release-сборка | `cargo build --release` | `target/release/faicode` — оптимизированный, для выкладывания |
-| все таргеты | `cargo build --all-targets` | бинарник + lib + артефакты тестов/CI одним проходом (как в CI) |
+| все таргеты | `cargo build --all-targets` | бинарник + lib + артефакты тестов одним проходом |
 | запуск без установки | `cargo run` / `cargo run --release` | запускает debug/release сборку прямо из workspace |
 | запуск с флагами | `cargo run -- --headless --prompt hi` | всё после `--` уходит в CLI `faicode` |
 | установка локально | `cargo install --path .` | кладёт `faicode` в `~/.cargo/bin` (добавить в PATH) |
 | установка из реестра | `cargo install faicode` | заработает после `cargo publish` на crates.io |
 | тесты | `cargo test` | 107 тестов (unit + приёмочные на бинарнике) |
-| проверка форматирования | `cargo fmt --check` | то же, что гоняет CI |
+| проверка форматирования | `cargo fmt --check` | проверка стиля кода |
 
 Кросс-компиляция — как для любого Rust-бинарника: добавить таргет и собрать:
 
@@ -294,10 +294,17 @@ src/
 
 ## 📦 Публикация
 
-После `git push` на GitHub динамические плашки загорятся сами:
+CI-воркфлоу пока нет — те же проверки запускаются локально перед push:
 
-- **CI** — [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `cargo fmt --check` + `cargo build --all-targets` + `cargo test` на Ubuntu и Windows. Бейдж CI в шапке ведёт на `OWNER/REPO` — после push замени на свой путь (картинка статическая «cargo test» уже показывает 107 passed, так что README не битый и до этого).
-- **crates.io / docs.rs** — загорятся после `cargo publish` (бейджи уже канонические).
+```sh
+cargo fmt --check
+cargo build --all-targets
+cargo test
+```
+
+CI и релизный воркфлоу появятся вместе с релизным конвейером. До этого плашки
+в шапке статические, поэтому README не бывает битым. **crates.io / docs.rs**
+загорятся после `cargo publish` (бейджи уже канонические).
 
 ## 📄 Лицензия
 
