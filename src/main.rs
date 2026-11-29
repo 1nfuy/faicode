@@ -31,6 +31,8 @@ struct CliArgs {
     headless: bool,
     /// `--tui` — явный флаг TUI-режима (без эффекта, TUI и так по умолчанию).
     tui: bool,
+    /// `--new` — не загружать сохранённую сессию workspace (начать заново).
+    new_session: bool,
     /// Промпт: `--prompt TEXT` или позиционный аргумент, иначе stdin (R8).
     prompt: Option<String>,
     /// Корень песочницы (R4): `--workspace PATH` (здесь; приоритет CLI).
@@ -102,6 +104,9 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
             "--tui" => {
                 // TUI — режим по умолчанию; флаг явный, поведение то же.
                 args.tui = true;
+            }
+            "--new" => {
+                args.new_session = true;
             }
             "--prompt" => {
                 let value = iter
@@ -322,7 +327,7 @@ async fn main() {
         // Справка — не прогон: текст в stdout, код 0 (R8: 0 — успех).
         write_stream(
             "faicode — TUI agent (R7) with headless mode (R8)\n\
-             usage: faicode [--tui | --headless] [--prompt TEXT] [--workspace PATH]\n\
+             usage: faicode [--tui | --headless] [--prompt TEXT] [--workspace PATH] [--new]\n\
                             [--config PATH] [--provider gigachat|openai] [--api-key KEY]\n\
                             [--client-id ID] [--client-secret SECRET]\n\
                             [--auth-endpoint URL] [--api-endpoint URL] [--model NAME]\n\
@@ -372,7 +377,7 @@ async fn main() {
     }
 
     // TUI по умолчанию (R7): живой агент в трёх зонах, Ctrl-C — отмена/выход.
-    if let Err(e) = run_app(&config, args.prompt).await {
+    if let Err(e) = run_app(&config, args.prompt, args.new_session).await {
         write_stream(&format!("{BIN_NAME}: tui: {e}\n"), true).await;
         std::process::exit(1);
     }
@@ -409,6 +414,11 @@ mod tests {
         assert!(args.help);
         assert!(args.version);
         assert!(args.prompt.is_none());
+
+        // --new — TUI-флаг «начать сессию заново».
+        let args = parse_tokens(&["--new".to_string()]).unwrap();
+        assert!(args.new_session);
+        assert!(!args.headless);
     }
 
     #[test]

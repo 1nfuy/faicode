@@ -25,7 +25,7 @@ pub const MAX_AGENT_STEPS: usize = 40;
 pub const MAX_ARGUMENT_RETRIES: usize = 3;
 
 /// Сообщение диалога, которое уходит в модель на каждом шаге (R2).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
     pub content: String,

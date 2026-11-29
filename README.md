@@ -5,7 +5,7 @@ agent loop on top of **GigaChat** (OAuth + SSE) or **any OpenAI-compatible
 chat/completions API**, workspace-guarded tools, and a scriptable headless mode.
 
 <p>
-  <img src="https://img.shields.io/badge/tests-107%20passing-brightgreen" alt="tests: 107 passing">
+  <img src="https://img.shields.io/badge/tests-126%20passing-brightgreen" alt="tests: 126 passing">
   <img src="https://img.shields.io/badge/rust-edition%202021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational" alt="platforms: Windows, Linux, macOS">
@@ -73,9 +73,12 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
 - **Headless contract** — exactly one JSON line on stdout, diagnostics on
   stderr, exit codes `0` / `1` / `3`. Easy to pipe into `jq`, CI, or another
   agent.
+- **Sessions that survive restarts** — one conversation per workspace is
+  auto-saved to `$HOME/.fai/sessions/` and restored on the next launch, with
+  the display log and prompt history; `--new` starts over.
 - **Async all the way down** — tokio for HTTP, files, processes, stdin and
   signals; no blocking IO in async paths.
-- **Offline test suite** — 107 tests, including acceptance tests that run the
+- **Offline test suite** — 126 tests, including acceptance tests that run the
   actual binary; no network or credentials required.
 
 ## Requirements
@@ -144,6 +147,7 @@ faicode "review src/tools.rs"
 faicode --prompt "write a test for resolve_within" --workspace ./project
 faicode --model GigaChat --theme midnight
 faicode --provider openai --api-endpoint http://localhost:1234/v1 --model local
+faicode --new                               # ignore the saved session
 ```
 
 Zones:
@@ -173,6 +177,29 @@ Keys:
 
 Each prompt and answer is appended to a bounded dialog history (64 messages,
 whole turns only), so follow-up questions keep context without growing forever.
+
+### Sessions
+
+One conversation per workspace is saved automatically to
+`$HOME/.fai/sessions/<fnv1a-hex>.json` (`%USERPROFILE%\.fai\sessions\` on
+Windows): the model context (64 messages), the display log (10,000 lines), and
+up to 100 prompts per profile for Ctrl-P/Ctrl-N. The file is written after
+every completed turn and once more on a clean exit, atomically (temp file +
+rename); a failed save only adds one `✖` line to the log. The key is the
+canonical workspace path only, so the same dialog continues across profiles and
+models.
+
+Starting in the same directory restores the conversation with a
+`── restored from previous session ──` separator and `restored · N messages` in
+the status line. If the active profile differs from the saved one, the log
+shows `session: N messages · saved with profile "X" · active "Y"` followed by
+`── profile: Y ──`; within the same profile a model change adds
+`note: session saved with model X · now Y`. Nothing blocks — you decide whether
+to continue the old context or clear it.
+
+`--new` skips loading and overwrites the saved session at the next completed
+turn. Headless runs never read or write sessions. No home directory, a corrupt
+file, or an unknown format version simply starts a clean session.
 
 ## Headless mode
 
@@ -381,7 +408,8 @@ src/
               exit codes 0/1/3, help/version
   lib.rs      public crate surface (module re-exports)
   app.rs      live TUI loop: select! over keys, agent completion and spinner;
-              dialog history, stale-result guard, Ctrl-C/T/L/U
+              input editing, prompt history, log scroll, session autosave,
+              stale-result guard, Ctrl-C/T/L/U
   agent.rs    R2/R3/R5: model/tool traits, multi-turn loop, 40 steps, 3 retries
   provider.rs R1: GigaChat OAuth, SSE streaming, function-call assembly,
               provider selection (build_model)
@@ -392,7 +420,8 @@ src/
               cursor, background fill, terminal restore
   headless.rs R8: one JSON line, exit-code mapping, cancellation
   config.rs   CLI/env/file/defaults, validation, config-file discovery
-  session.rs  bounded dialog history and cancellation-token helper
+  session.rs  bounded dialog history, cancellation-token helper, and the
+              per-workspace saved session ($HOME/.fai/sessions, atomic write)
   theme.rs    🎨 six palettes (FAI MSU light/dark, violet, paper, midnight,
               Nord) — the only color values in the crate
 ```
@@ -402,7 +431,7 @@ src/
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --all-targets          # 107 tests: 98 unit + 9 binary acceptance
+cargo test --all-targets          # 126 tests: 117 unit + 9 binary acceptance
 cargo build --release
 ```
 

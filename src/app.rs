@@ -19,7 +19,9 @@
 //! не async-путь), канал — tokio mpsc. Никакого unwrap/expect, никакого
 //! блокирующего IO в async.
 
+use std::collections::BTreeMap;
 use std::io;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{Agent, AgentError, Message};
 use crate::config::Config;
 use crate::provider::build_model;
-use crate::session::Session;
+use crate::session::{self, SavedSession, Session, SESSION_SEPARATOR, SESSION_VERSION};
 use crate::tools::Tools;
 use crate::tui;
 use crate::tui::FAICODE_BANNER;
@@ -94,6 +96,8 @@ struct UiState {
     cursor: usize,
     /// Отправленные промпты в порядке «старые → новые» (Ctrl-P / Ctrl-N).
     history: Vec<String>,
+    /// Истории промптов всех профилей из сохранённой сессии.
+    history_by_profile: BTreeMap<String, Vec<String>>,
     /// Позиция в истории, пока идёт листание; `None` — обычный ввод.
     history_pos: Option<usize>,
     /// Текст, набранный до входа в историю: возвращается за её концом.
@@ -104,6 +108,12 @@ struct UiState {
     log_width: u16,
     /// Высота внутренней области лога на последнем кадре (размер страницы).
     log_page: usize,
+    /// Канонический workspace — ключ файла сессии.
+    session_workspace: PathBuf,
+    /// Модель текущего запуска (для уведомления при восстановлении).
+    model: String,
+    /// Активный профиль (пусто — профиль не выбран).
+    profile: String,
     status: String,
     running: bool,
     token: Option<CancellationToken>,
@@ -127,11 +137,15 @@ impl UiState {
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
+            history_by_profile: BTreeMap::new(),
             history_pos: None,
             draft: String::new(),
             scroll: 0,
             log_width: 0,
             log_page: 0,
+            session_workspace: config.workspace.clone(),
+            model: config.model.clone(),
+            profile: String::new(),
             status: idle_status(config),
             running: false,
             token: None,
@@ -410,6 +424,53 @@ impl UiState {
             .extend(FAICODE_BANNER.iter().map(|s| (*s).to_string()));
         self.scroll = 0;
     }
+
+    /// Снимок для сохранения: контекст, лог и история промптов всех профилей.
+    fn snapshot(&self) -> SavedSession {
+        let mut prompts = self.history_by_profile.clone();
+        prompts.insert(self.profile.clone(), self.history.clone());
+        SavedSession {
+            version: SESSION_VERSION,
+            workspace: self.session_workspace.to_string_lossy().into_owned(),
+            profile: self.profile.clone(),
+            model: self.model.clone(),
+            messages: self.session.snapshot(),
+            log: self.log.clone(),
+            prompts,
+        }
+    }
+
+    /// Применить сохранённую сессию: лог, контекст и историю промптов.
+    /// Смена профиля/модели — только уведомление в логе, без блокировки.
+    fn restore(&mut self, saved: SavedSession) {
+        self.history_by_profile = saved.prompts;
+        self.history = self
+            .history_by_profile
+            .get(&self.profile)
+            .cloned()
+            .unwrap_or_default();
+        self.session = Session::restore(saved.messages);
+
+        if !saved.log.is_empty() {
+            self.log = saved.log;
+            self.log_push(SESSION_SEPARATOR.to_string());
+        }
+        if saved.profile != self.profile {
+            self.log_push(format!(
+                "session: {} messages · saved with profile \"{}\" · active \"{}\"",
+                self.session.len(),
+                saved.profile,
+                self.profile
+            ));
+            self.log_push(format!("── profile: {} ──", self.profile));
+        } else if saved.model != self.model {
+            self.log_push(format!(
+                "note: session saved with model {} · now {}",
+                saved.model, self.model
+            ));
+        }
+        self.status = format!("restored · {} messages", self.session.len());
+    }
 }
 
 /// Статус в простое: провайдер, модель, workspace и доступные клавиши.
@@ -531,9 +592,14 @@ fn handle_key(
 }
 
 /// Запустить TUI-цикл (R7 + живой агент). Выход: Esc или Ctrl-C в простое
-/// (терминал восстановлен). Возвращает `Err` только при невозможности
+/// (терминал восстановлен). `new_session` (`--new`) пропускает загрузку
+/// сохранённой сессии. Возвращает `Err` только при невозможности
 /// инициализировать терминал (вне TTY и т.п.).
-pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Result<()> {
+pub async fn run_app(
+    config: &Config,
+    initial_prompt: Option<String>,
+    new_session: bool,
+) -> io::Result<()> {
     let mut theme = tui::Theme::from_name(&config.theme).unwrap_or_else(tui::theme);
     let mut terminal_guard = tui::Terminal::init()?;
     let mut rat_terminal = tui::terminal()?;
@@ -561,7 +627,21 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
 
     let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<AppEvent>();
 
+    // Сессия: ключ — канонический workspace; нет домашнего каталога или
+    // битый файл — стартуем с чистого листа, без ошибки.
+    let session_dir = session::sessions_dir();
+    let canonical_workspace = tokio::fs::canonicalize(&config.workspace)
+        .await
+        .unwrap_or_else(|_| config.workspace.clone());
     let mut state = UiState::new(config);
+    state.session_workspace = canonical_workspace.clone();
+    if !new_session {
+        if let Some(dir) = &session_dir {
+            if let Some(saved) = session::load_session(dir, &canonical_workspace).await {
+                state.restore(saved);
+            }
+        }
+    }
 
     if let Some(prompt) = initial_prompt {
         state.submit(&prompt, config, &agent_tx);
@@ -590,6 +670,12 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
                     AppEvent::AgentDone { id, result } => state.finish(id, result),
                 }
                 redraw = true;
+                // Каждый завершённый ход сразу попадает на диск.
+                if let Some(dir) = &session_dir {
+                    if let Err(e) = session::save_session(dir, &state.snapshot()).await {
+                        state.log_push(format!("✖ session save failed: {e}"));
+                    }
+                }
             }
             _ = ticker.tick() => {
                 // Тик нужен только для спиннера/таймера в работе.
@@ -631,6 +717,11 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
         }
     }
 
+    // Чистый выход: сохранить сессию ещё раз (подхватывает правки лога и
+    // истории промптов, не завершившиеся турном).
+    if let Some(dir) = &session_dir {
+        let _ = session::save_session(dir, &state.snapshot()).await;
+    }
     let _ = terminal_guard.restore();
     Ok(())
 }
@@ -890,6 +981,73 @@ mod tests {
             state.log.last().map(String::as_str),
             Some(format!("l{}", MAX_LOG_LINES + 4).as_str())
         );
+    }
+
+    #[test]
+    fn snapshot_and_restore_round_trip_log_context_and_prompts() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        state.session_workspace = PathBuf::from("C:\\work\\alpha");
+        state.log.clear();
+        state.log_push("▸ hi".to_string());
+        state.record_prompt("hi");
+        state.session.push_user("hi");
+        state.session.push_assistant("hello");
+
+        let saved = state.snapshot();
+        assert_eq!(saved.workspace, "C:\\work\\alpha");
+        assert_eq!(saved.profile, "");
+        assert_eq!(saved.prompts.get("").map(Vec::len), Some(1));
+        assert_eq!(saved.messages.len(), 2);
+
+        let mut restored = UiState::new(&cfg);
+        restored.session_workspace = PathBuf::from("C:\\work\\alpha");
+        restored.log.clear();
+        restored.restore(saved);
+        assert_eq!(restored.session.len(), 2);
+        assert_eq!(restored.history, vec!["hi".to_string()]);
+        assert!(restored.log.iter().any(|line| line == SESSION_SEPARATOR));
+        assert!(restored.log.iter().any(|line| line == "▸ hi"));
+        assert!(restored.status.contains("restored"));
+    }
+
+    #[test]
+    fn restore_warns_on_profile_change_instead_of_the_model_note() {
+        let cfg = Config::default();
+        let mut previous = UiState::new(&cfg);
+        previous.log.clear();
+        previous.profile = "local".to_string();
+        previous.model = "llama3".to_string();
+        previous.session.push_user("hi");
+        let saved = previous.snapshot();
+
+        let mut state = UiState::new(&cfg);
+        state.log.clear();
+        state.profile = "work".to_string();
+        state.model = "gpt-4o".to_string();
+        state.restore(saved);
+        let log = state.log.join("\n");
+        assert!(log.contains("saved with profile \"local\""));
+        assert!(log.contains("── profile: work ──"));
+        assert!(!log.contains("note: session saved with model"));
+    }
+
+    #[test]
+    fn restore_notes_model_change_within_the_same_profile() {
+        let cfg = Config::default();
+        let mut previous = UiState::new(&cfg);
+        previous.log.clear();
+        previous.model = "llama3".to_string();
+        previous.session.push_user("hi");
+        let saved = previous.snapshot();
+
+        let mut state = UiState::new(&cfg);
+        state.log.clear();
+        state.model = "gpt-4o".to_string();
+        state.restore(saved);
+        let log = state.log.join("\n");
+        assert!(log.contains("note: session saved with model llama3"));
+        assert!(!log.contains("saved with profile"));
     }
 
     #[test]

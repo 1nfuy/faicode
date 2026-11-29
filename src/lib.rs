@@ -54,7 +54,10 @@ pub use headless::{format_headless_error, run_headless, HeadlessOutput};
 /// settings (env/file/CLI, see `config`).
 pub use app::run_app;
 pub use config::Config;
-pub use session::{Session, MAX_HISTORY_MESSAGES};
+pub use session::{
+    load_session, save_session, session_file, sessions_dir, workspace_key, SavedSession, Session,
+    MAX_HISTORY_MESSAGES, SESSION_SEPARATOR, SESSION_VERSION,
+};
 
 /// Providers: GigaChat (R1) by default, plus any OpenAI-compatible
 /// chat/completions endpoint via `build_model` / `OpenAiProvider`.

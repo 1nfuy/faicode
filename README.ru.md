@@ -12,7 +12,7 @@
   <!-- стек и контракт -->
   <img src="https://img.shields.io/badge/rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT">
-  <img src="https://img.shields.io/badge/tests-107%20passed-brightgreen" alt="tests: 107 passed">
+  <img src="https://img.shields.io/badge/tests-126%20passed-brightgreen" alt="tests: 126 passed">
   <img src="https://img.shields.io/badge/stdout-JSON%200%2F1%2F3-blueviolet" alt="stdout: one JSON line, exit 0/1/3">
   <img src="https://img.shields.io/badge/async-tokio-blue" alt="async: tokio">
   <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-informational" alt="platform: windows | linux | macos">
@@ -64,7 +64,7 @@
 ```sh
 cargo build              # debug: target/debug/faicode
 cargo build --release    # оптимизированный: target/release/faicode
-cargo test               # 107 тестов: unit + приёмочные на бинарнике
+cargo test               # 126 тестов: unit + приёмочные на бинарнике
 ```
 
 Как ещё можно собрать — см. [Сборка](#сборка).
@@ -80,6 +80,7 @@ FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... faicode   # GigaChat настроен и
 faicode --provider openai --api-endpoint https://api.openai.com/v1 \
         --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
 faicode --provider openai --api-endpoint http://localhost:11434/v1 --model llama3.1
+faicode --new                 # не загружать сохранённую сессию
 ```
 
 Зоны (R7): **лог** (всё доступное место сверху; при старте — многострочный
@@ -108,6 +109,29 @@ ASCII-баннер FAICODE; длинные строки переносятся, 
 | Ctrl-T | переключить тему по кругу (шесть палитр; hex-значения только из `src/theme.rs`) |
 | Ctrl-L | очистить лог (баннер возвращается) |
 | Ctrl-U | очистить ввод |
+
+### 💾 Сессии
+
+Один диалог на workspace сохраняется автоматически в
+`$HOME/.fai/sessions/<fnv1a-hex>.json` (`%USERPROFILE%\.fai\sessions\` на
+Windows): контекст модели (64 сообщения), лог TUI (10 000 строк) и до 100
+промптов на профиль для Ctrl-P/Ctrl-N. Файл пишется после каждого
+завершённого хода и ещё раз при чистом выходе, атомарно (временный файл +
+rename); неудачное сохранение добавляет в лог одну строку `✖`. Ключ — только
+канонический путь workspace, поэтому один диалог продолжается при смене
+профиля или модели.
+
+Запуск в том же каталоге восстанавливает диалог: в логе появляется
+`── restored from previous session ──`, в статусе — `restored · N messages`.
+Если активный профиль отличается от сохранённого, лог пишет
+`session: N messages · saved with profile "X" · active "Y"` и
+`── profile: Y ──`; при том же профиле смена модели даёт
+`note: session saved with model X · now Y`. Ничего не блокируется — решать,
+продолжать старый контекст или очистить, вам.
+
+`--new` пропускает загрузку и перезаписывает сохранённую сессию после первого
+завершённого хода. Headless-прогоны сессии не читают и не пишут. Нет домашнего
+каталога, файл битый или неизвестная версия формата — просто чистая сессия.
 
 ### Headless (`--headless`, R8)
 
@@ -141,7 +165,7 @@ Rust, работают все стандартные сборки cargo:
 | запуск с флагами | `cargo run -- --headless --prompt hi` | всё после `--` уходит в CLI `faicode` |
 | установка локально | `cargo install --path .` | кладёт `faicode` в `~/.cargo/bin` (добавить в PATH) |
 | установка из реестра | `cargo install faicode` | заработает после `cargo publish` на crates.io |
-| тесты | `cargo test` | 107 тестов (unit + приёмочные на бинарнике) |
+| тесты | `cargo test` | 126 тестов (unit + приёмочные на бинарнике) |
 | проверка форматирования | `cargo fmt --check` | проверка стиля кода |
 
 Кросс-компиляция — как для любого Rust-бинарника: добавить таргет и собрать:
@@ -263,7 +287,8 @@ src/
   main.rs    CLI: TUI по умолчанию / --headless; коды 0/1/3; справка и версия; --bin faicode
   lib.rs     публичные типы крейта (re-export модулей)
   app.rs     TUI-цикл (R7 + живой агент): select! по клавишам/агенту/спиннеру,
-             ввод, отрисовка, Ctrl-C/T/L/U, баннер, защита от устаревших результатов
+             редактирование ввода, история промптов, прокрутка лога, автосохранение
+             сессии, Ctrl-C/T/L/U, баннер, защита от устаревших результатов
   agent.rs   цикл R2/R3/R5: Model/Tool трейт, многоходовая история, отмена,
              MAX_AGENT_STEPS=40, ретраи=3
   provider.rs GigaChat (R1): OAuth-обмен + настоящий SSE-стрим (Bearer),
@@ -278,7 +303,8 @@ src/
   theme.rs   🎨 шесть палитр (FAI светлая/тёмная, violet, paper, midnight,
              Nord) — только здесь есть цвета
   config.rs  настройки: CLI/env/файл/дефолты (R1/R8), FAI_CONFIG, валидация
-  session.rs ограниченная многоходовая история + хелпер отмены
+  session.rs ограниченная многоходовая история, хелпер отмены и сохранённая
+             сессия workspace ($HOME/.fai/sessions, атомарная запись)
 ```
 
 ## 🧪 Тесты
@@ -295,7 +321,7 @@ src/
 - 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, заливка фона, автопрокрутка, клампинг курсора, Ctrl-C восстанавливает терминал, Ctrl-T обходит все шесть тем по кругу
 - 🧾 R8: `cargo test` сам собирает актуальный `target/debug/faicode` и гоняет его без сети/секретов: пустой client_id → код 1 c одной JSON-строкой, битый флаг → код 1, `--help`/`--version` → код 0; headless с пустым промптом → код 1
 - ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, `FAI_CONFIG`, NaN temperature / нулевой timeout отвергаются, workspace пуст до `load`, имена тем и алиасы нормализуются, неизвестная тема игнорируется, алиасы провайдера и дефолты OpenAI не затирают явные endpoint/model
-- 🧠 session: ограничение истории сохраняет целые ходы; TUI игнорирует устаревшие результаты отменённых прогонов
+- 🧠 session: ограничение истории сохраняет целые ходы; snapshot/restore лога и промптов; round-trip через диск, битый файл и чужая версия — `None`; уведомления о смене профиля/модели; TUI игнорирует устаревшие результаты отменённых прогонов
 
 ## 📦 Публикация
 
