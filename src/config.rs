@@ -2,10 +2,12 @@
 //!
 //! Формат конфиг-файла — простые строки `ключ = значение` (пробелы вокруг
 //! `=` не значимы), комментарии `#`/`;`, значения можно оборачивать в двойные
-//! или одинарные кавычки. Поддерживаемые ключи: `client_id`, `client_secret`,
-//! `auth_endpoint`, `api_endpoint`, `model`, `temperature`, `timeout_secs`,
-//! `leeway_secs`, `workspace`, `theme` (`fai`, `violet`, `paper`, `fai-dark`,
-//! `midnight`, `nord`; алиасы `light`/`dark`/`lavender`).
+//! или одинарные кавычки. Поддерживаемые ключи: `provider` (`gigachat` по
+//! умолчанию или `openai` — любой OpenAI-совместимый chat/completions),
+//! `api_key`, `client_id`, `client_secret`, `auth_endpoint`, `api_endpoint`,
+//! `model`, `temperature`, `timeout_secs`, `leeway_secs`, `workspace`, `theme`
+//! (`fai`, `violet`, `paper`, `fai-dark`, `midnight`, `nord`; алиасы
+//! `light`/`dark`/`lavender`).
 //!
 //! Чтение файла — только tokio::fs (async IO; блокирующего IO в async-путях
 //! нет, AGENTS.md). Никакого unwrap/expect вне тестов.
@@ -14,10 +16,46 @@ use std::path::PathBuf;
 
 use crate::theme as fai_theme;
 
+/// Дефолтный API-эндпоинт GigaChat (`provider = gigachat`).
+pub const GIGACHAT_DEFAULT_ENDPOINT: &str =
+    "https://gigachat.devices.sberbank.ru/api/v1/chat/completions";
+
+/// Дефолтный API-эндпоинт OpenAI (`provider = openai`).
+pub const OPENAI_DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
+
+/// Дефолтная модель GigaChat.
+pub const GIGACHAT_DEFAULT_MODEL: &str = "GigaChat-Pro";
+
+/// Дефолтная модель OpenAI-совместимого провайдера. Своя модель у каждого
+/// сервера (OpenRouter, Ollama, vLLM...) задаётся через `model`/`--model`.
+pub const OPENAI_DEFAULT_MODEL: &str = "gpt-4o-mini";
+
+/// Имя провайдера по умолчанию.
+pub const DEFAULT_PROVIDER: &str = "gigachat";
+
+/// Поддерживаемые провайдеры (канонические имена).
+pub const PROVIDERS: [&str; 2] = ["gigachat", "openai"];
+
+/// Каноническое имя провайдера из значения CLI/env/файла.
+///
+/// `None` — неизвестно: файл/env значение игнорируют, CLI сообщает об ошибке.
+pub fn normalize_provider(value: &str) -> Option<&'static str> {
+    let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
+    match normalized.as_str() {
+        "gigachat" | "giga" | "sber" | "sberbank" => Some("gigachat"),
+        "openai" | "open-ai" | "oai" | "openai-compatible" | "compatible" => Some("openai"),
+        _ => None,
+    }
+}
+
 /// Переопределения из CLI-флагов (R8 + настройки провайдера). `None` — флаг не
 /// задан, значение не трогаем (приоритет ниже env/файла не опускаем).
 #[derive(Debug, Clone, Default)]
 pub struct CliOverrides {
+    /// `gigachat` (по умолчанию) или `openai`.
+    pub provider: Option<String>,
+    /// Bearer-ключ OpenAI-совместимого провайдера (`--api-key`).
+    pub api_key: Option<String>,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub auth_endpoint: Option<String>,
@@ -35,6 +73,12 @@ pub struct CliOverrides {
 /// Собранные настройки (R1/R8 + TUI): конфиг-файл → env → CLI-флаги.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Провайдер: `gigachat` (по умолчанию) или `openai` — любой
+    /// OpenAI-совместимый эндпоинт chat/completions.
+    pub provider: String,
+    /// Bearer-ключ OpenAI-совместимого провайдера; пустой — без заголовка
+    /// Authorization (локальные серверы без ключа).
+    pub api_key: String,
     /// OAuth `client_id` GigaChat (R1).
     pub client_id: String,
     /// OAuth `client_secret` GigaChat (R1).
@@ -60,12 +104,13 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            provider: DEFAULT_PROVIDER.to_string(),
+            api_key: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
             auth_endpoint: "https://ngw.devices.sberbank.ru:9443/api/v2/oauth".to_string(),
-            api_endpoint: "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
-                .to_string(),
-            model: "GigaChat-Pro".to_string(),
+            api_endpoint: GIGACHAT_DEFAULT_ENDPOINT.to_string(),
+            model: GIGACHAT_DEFAULT_MODEL.to_string(),
             temperature: 0.7,
             timeout_secs: 120,
             leeway_secs: 120,
@@ -100,6 +145,7 @@ impl Config {
         }
         cfg.merge_env();
         cfg.merge_cli(overrides);
+        cfg.apply_provider_defaults();
         if cfg.workspace.as_os_str().is_empty() {
             cfg.workspace = std::env::current_dir().map_err(|e| format!("workspace: {e}"))?;
         }
@@ -124,7 +170,23 @@ impl Config {
     pub fn from_file_text(text: &str) -> Self {
         let mut cfg = Config::default();
         cfg.merge_file_text(text);
+        cfg.apply_provider_defaults();
         cfg
+    }
+
+    /// Подставить дефолты, зависящие от провайдера, если пользователь не
+    /// переопределил endpoint/модель. Сравнение с GigaChat-дефолтами — это и
+    /// есть «не переопределил»: значения совпадают только до первой явной
+    /// настройки.
+    fn apply_provider_defaults(&mut self) {
+        if self.provider == "openai" {
+            if self.api_endpoint == GIGACHAT_DEFAULT_ENDPOINT {
+                self.api_endpoint = OPENAI_DEFAULT_ENDPOINT.to_string();
+            }
+            if self.model == GIGACHAT_DEFAULT_MODEL {
+                self.model = OPENAI_DEFAULT_MODEL.to_string();
+            }
+        }
     }
 
     /// Тема тёмная? (по каноническому имени или алиасу)
@@ -134,6 +196,12 @@ impl Config {
 
     fn set_str(&mut self, key: &str, value: &str) {
         match key {
+            "provider" => {
+                if let Some(name) = normalize_provider(value) {
+                    self.provider = name.to_string();
+                }
+            }
+            "api_key" => self.api_key = value.to_string(),
             "client_id" => self.client_id = value.to_string(),
             "client_secret" => self.client_secret = value.to_string(),
             "auth_endpoint" => self.auth_endpoint = value.to_string(),
@@ -166,6 +234,8 @@ impl Config {
     }
 
     fn merge_env(&mut self) {
+        self.set_env("FAI_PROVIDER", "provider");
+        self.set_env("FAI_API_KEY", "api_key");
         self.set_env("FAI_CLIENT_ID", "client_id");
         self.set_env("FAI_CLIENT_SECRET", "client_secret");
         self.set_env("FAI_AUTH_ENDPOINT", "auth_endpoint");
@@ -185,6 +255,12 @@ impl Config {
     }
 
     fn merge_cli(&mut self, o: &CliOverrides) {
+        if let Some(v) = &o.provider {
+            self.set_str("provider", v);
+        }
+        if let Some(v) = &o.api_key {
+            self.api_key = v.clone();
+        }
         if let Some(v) = &o.client_id {
             self.client_id = v.clone();
         }
@@ -296,10 +372,39 @@ mod tests {
     #[test]
     fn config_defaults_are_sensible() {
         let cfg = Config::default();
+        assert_eq!(cfg.provider, "gigachat");
+        assert!(cfg.api_key.is_empty());
         assert_eq!(cfg.model, "GigaChat-Pro");
         assert_eq!(cfg.temperature, 0.7);
         assert_eq!(cfg.timeout_secs, 120);
         assert!(!cfg.is_dark_theme());
+    }
+
+    #[test]
+    fn config_provider_aliases_and_openai_defaults() {
+        for alias in ["openai", "OpenAI", "open-ai", "oai", "openai_compatible"] {
+            let cfg = Config::from_file_text(&format!("provider = {alias}\n"));
+            assert_eq!(cfg.provider, "openai", "alias {alias}");
+            assert_eq!(cfg.api_endpoint, OPENAI_DEFAULT_ENDPOINT);
+            assert_eq!(cfg.model, OPENAI_DEFAULT_MODEL);
+        }
+        for alias in ["gigachat", "GigaChat", "sber", "sberbank"] {
+            let cfg = Config::from_file_text(&format!("provider = {alias}\n"));
+            assert_eq!(cfg.provider, "gigachat", "alias {alias}");
+            assert_eq!(cfg.api_endpoint, GIGACHAT_DEFAULT_ENDPOINT);
+        }
+
+        // Явные endpoint/модель не перетираются дефолтами провайдера.
+        let cfg = Config::from_file_text(
+            "provider = openai\napi_endpoint = http://localhost:1234/v1\nmodel = local-model\napi_key = k\n",
+        );
+        assert_eq!(cfg.api_endpoint, "http://localhost:1234/v1");
+        assert_eq!(cfg.model, "local-model");
+        assert_eq!(cfg.api_key, "k");
+
+        // Неизвестный провайдер из файла игнорируется.
+        let cfg = Config::from_file_text("provider = gemini\n");
+        assert_eq!(cfg.provider, "gigachat");
     }
 
     #[test]

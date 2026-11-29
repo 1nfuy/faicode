@@ -5,6 +5,7 @@ pub mod agent;
 pub mod app;
 pub mod config;
 pub mod headless;
+pub mod openai;
 pub mod provider;
 pub mod session;
 pub mod theme;
@@ -54,6 +55,9 @@ pub use app::run_app;
 pub use config::Config;
 pub use session::{Session, MAX_HISTORY_MESSAGES};
 
-/// GigaChat provider (R1) and its types — a convenient entry point for
-/// headless code.
-pub use provider::{GigaChatProvider, ProviderError, Result as ProviderResult, SseStream};
+/// Providers: GigaChat (R1) by default, plus any OpenAI-compatible
+/// chat/completions endpoint via `build_model` / `OpenAiProvider`.
+pub use openai::{OpenAiError, OpenAiProvider};
+pub use provider::{
+    build_model, GigaChatProvider, ProviderError, Result as ProviderResult, SseStream,
+};

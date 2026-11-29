@@ -12,7 +12,7 @@
   <!-- стек и контракт -->
   <img src="https://img.shields.io/badge/rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT">
-  <img src="https://img.shields.io/badge/tests-96%20passed-brightgreen" alt="tests: 96 passed">
+  <img src="https://img.shields.io/badge/tests-107%20passed-brightgreen" alt="tests: 107 passed">
   <img src="https://img.shields.io/badge/stdout-JSON%200%2F1%2F3-blueviolet" alt="stdout: one JSON line, exit 0/1/3">
   <img src="https://img.shields.io/badge/async-tokio-blue" alt="async: tokio">
   <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-informational" alt="platform: windows | linux | macos">
@@ -24,10 +24,12 @@
 > залит `theme.bg` — текст читаем на светлой и тёмной палитре, набираемый
 > промпт виден сразу в зоне «ввод». Ввод
 > уходит в живой агентский цикл «модель → вызов тула → результат → продолжение»
-> поверх провайдера **GigaChat** (OAuth + настоящий SSE-стрим, включая сборку
-> потокового `function_call`), инструменты read/write/list/bash заперты в
-> песочнице workspace, история диалога переживает запросы (ограничена, только
-> целые ходы), Ctrl-C отменяет запрос и восстанавливает терминал. UI остаётся
+> поверх **GigaChat** (OAuth + настоящий SSE-стрим, включая сборку потокового
+> `function_call`) **или любого OpenAI-совместимого chat/completions API**
+> (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, llama.cpp — Bearer-ключ,
+> `tools`/`tool_calls`), инструменты read/write/list/bash заперты в песочнице
+> workspace, история диалога переживает запросы (ограничена, только целые
+> ходы), Ctrl-C отменяет запрос и восстанавливает терминал. UI остаётся
 > отзывчивым, пока модель думает (`tokio::select!` по клавишам, завершению
 > агента и тику спиннера). Скорость — async Rust (tokio): ни одного
 > блокирующего IO в async-путях.
@@ -41,7 +43,7 @@
 
 | # | Требование | Реализация |
 |---|---|---|
-| R1 | OAuth-токен GigaChat и SSE-стрим текста по кускам | [`src/provider.rs`](src/provider.rs) (`ensure_token`, `stream_text`, `Model::step` с function calling) |
+| R1 | OAuth-токен GigaChat и SSE-стрим текста по кускам; плюс любой OpenAI-совместимый chat/completions | [`src/provider.rs`](src/provider.rs) (`ensure_token`, `stream_text`, `Model::step` с function calling), [`src/openai.rs`](src/openai.rs) (`OpenAiProvider`) |
 | R2 | Цикл «вызов тула → результат → продолжение» | [`src/agent.rs`](src/agent.rs) (`Agent::run_conversation`), вживую в TUI [`src/app.rs`](src/app.rs) с историей диалога [`src/session.rs`](src/session.rs) |
 | R3 | Битый JSON в аргументах тула → ретрай с текстом ошибки, максимум 3, не паника | [`src/agent.rs`](src/agent.rs) (`MAX_ARGUMENT_RETRIES`) |
 | R4 | Путь вне workspace или симлинк наружу → отказ | [`src/tools.rs`](src/tools.rs) (`check_path`, `resolve_within`, async `resolve_within_async`) |
@@ -62,7 +64,7 @@
 ```sh
 cargo build              # debug: target/debug/faicode
 cargo build --release    # оптимизированный: target/release/faicode
-cargo test               # 96 тестов: unit + приёмочные на бинарнике
+cargo test               # 107 тестов: unit + приёмочные на бинарнике
 ```
 
 Как ещё можно собрать — см. [Сборка](#сборка).
@@ -74,13 +76,16 @@ faicode                       # запуск TUI, ввод промпта в н�
 faicode "привет"              # позиционный аргумент — автоотправка при старте
 faicode --prompt "привет"     # то же через флаг
 faicode --theme midnight      # тёмная палитра; Ctrl-T листает все шесть
-FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... faicode   # провайдер настроен из env
+FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... faicode   # GigaChat настроен из env
+faicode --provider openai --api-endpoint https://api.openai.com/v1 \
+        --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
+faicode --provider openai --api-endpoint http://localhost:11434/v1 --model llama3.1
 ```
 
 Зоны (R7): **лог** (всё доступное место сверху; при старте — многострочный
 ASCII-баннер FAICODE; длинные строки переносятся, вид автопрокручивается к
-последнему сообщению), **статус** (строка над вводом; модель, workspace,
-спиннер и секунды запроса, пока он идёт), **ввод** (последняя строка —
+последнему сообщению), **статус** (строка над вводом; провайдер, модель,
+workspace, спиннер и секунды запроса, пока он идёт), **ввод** (последняя строка —
 набираемый текст виден сразу, акцентный цвет на фоне темы). Ответ модели
 дописывается в лог с `◯ `, запрос — с `▸ `, ошибки — с `✖ `. Диалог
 многоходовый: предыдущие вопросы и ответы уходят со следующим запросом
@@ -131,7 +136,7 @@ Rust, работают все стандартные сборки cargo:
 | запуск с флагами | `cargo run -- --headless --prompt hi` | всё после `--` уходит в CLI `faicode` |
 | установка локально | `cargo install --path .` | кладёт `faicode` в `~/.cargo/bin` (добавить в PATH) |
 | установка из реестра | `cargo install faicode` | заработает после `cargo publish` на crates.io |
-| тесты | `cargo test` | 96 тестов (unit + приёмочные на бинарнике) |
+| тесты | `cargo test` | 107 тестов (unit + приёмочные на бинарнике) |
 | проверка форматирования | `cargo fmt --check` | то же, что гоняет CI |
 
 Кросс-компиляция — как для любого Rust-бинарника: добавить таргет и собрать:
@@ -175,11 +180,13 @@ FAI по умолчанию); зоны TUI заливают `theme.bg`, так �
 
 | Переменная окружения | Флаг CLI | Ключ файла | За что отвечает | По умолчанию |
 |---|---|---|---|---|
+| `FAI_PROVIDER` | `--provider NAME` | `provider` | Провайдер (R1): `gigachat` или `openai` — любой OpenAI-совместимый chat/completions. Алиасы: `sber`, `openai-compatible`, `compatible`. Неизвестное значение в файле/env игнорируется, неизвестный `--provider` — ошибка CLI | `gigachat` |
+| `FAI_API_KEY` | `--api-key KEY` | `api_key` | Bearer-ключ для `openai`-провайдера. Пустой — заголовок `Authorization` не отправляется (локальные серверы без ключа) | — |
 | `FAI_CLIENT_ID` | `--client-id ID` | `client_id` | OAuth `client_id` GigaChat: идентификатор приложения, которым подписывается обмен токена (R1). Без него провайдер честно падает `{"error":"oauth: ..."}` кодом 1 | — |
 | `FAI_CLIENT_SECRET` | `--client-secret SECRET` | `client_secret` | OAuth `client_secret` GigaChat: секрет приложения в паре с client_id для Basic-auth при обмене токена (R1) | — |
-| `FAI_AUTH_ENDPOINT` | `--auth-endpoint URL` | `auth_endpoint` | URL OAuth-эндпоинта, куда уходит POST со scope для получения `access_token` (R1) | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` |
-| `FAI_API_ENDPOINT` | `--api-endpoint URL` | `api_endpoint` | URL SSE-эндпоинта `chat/completions`, откуда стримятся куски текста (R1) | `https://gigachat.devices.sberbank.ru/api/v1/chat/completions` |
-| `FAI_MODEL` | `--model NAME` | `model` | Имя модели в теле запроса `chat/completions` (R1) | `GigaChat-Pro` |
+| `FAI_AUTH_ENDPOINT` | `--auth-endpoint URL` | `auth_endpoint` | URL OAuth-эндпоинта GigaChat, куда уходит POST со scope для получения `access_token` (R1; для `openai` не используется) | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` |
+| `FAI_API_ENDPOINT` | `--api-endpoint URL` | `api_endpoint` | Базовый URL (`https://host/v1`) или полный `chat/completions`-эндпоинт: для `gigachat` — SSE-стрим текста, для `openai` — суффикс `/chat/completions` добавляется сам (R1) | `gigachat`: `https://gigachat.devices.sberbank.ru/api/v1/chat/completions`; `openai`: `https://api.openai.com/v1/chat/completions` |
+| `FAI_MODEL` | `--model NAME` | `model` | Имя модели в теле запроса `chat/completions` (R1) | `gigachat`: `GigaChat-Pro`; `openai`: `gpt-4o-mini` |
 | `FAI_TEMPERATURE` | `--temperature N` | `temperature` | `temperature` в теле запроса (R1): 0.0–2.0, креативность генерации | `0.7` |
 | `FAI_TIMEOUT_SECS` | `--timeout SECS` | `timeout_secs` | Таймаут одного сетевого запроса reqwest (R1/R8): рвёт зависшее соединение чистым `Err`, не зависание | `120` |
 | `FAI_LEEWAY_SECS` | `--leeway SECS` | `leeway_secs` | Запас до истечения токена (сек), при котором `ensure_token` обновляет токен заранее (R1) | `120` |
@@ -190,9 +197,59 @@ FAI по умолчанию); зоны TUI заливают `theme.bg`, так �
 Формат файла (`fai.conf` рядом с запуском, `~/.fai/config`, или `--config PATH`):
 строки `ключ = значение`, комментарии `#`/`;`, значения можно в кавычках;
 неизвестные ключи и битые числа молча игнорируются (валидные применяются).
-Без `client_id`/`client_secret` провайдер честно падает
+
+```ini
+# GigaChat (по умолчанию)
+provider = gigachat
+client_id = "..."
+client_secret = "..."
+model = GigaChat-Pro
+
+# или любой OpenAI-совместимый сервер
+# provider = openai
+# api_endpoint = https://api.openai.com/v1
+# api_key = "..."
+# model = gpt-4o-mini
+
+temperature = 0.7
+timeout_secs = 120
+workspace = .
+theme = midnight
+```
+
+В конфиге может лежать API-ключ: держите его вне системы контроля версий
+(`~/.fai/config` или неотслеживаемый `fai.conf`) либо передавайте через
+`FAI_API_KEY` / `--api-key`.
+
+Без `client_id`/`client_secret` GigaChat честно падает
 `{"error":"oauth: ..."}` кодом 1 — не паника и не зависание (таймаут reqwest
 рвёт зависший сетевой шаг, лимит R5 рвёт зацикленную модель).
+
+### 🧩 Провайдеры
+
+`--provider gigachat` (по умолчанию) говорит на диалекте GigaChat OAuth +
+`function_call`. `--provider openai` говорит на диалекте OpenAI
+chat/completions (`tools`/`tool_calls`, `role: tool`) и работает с любым
+сервером, который его реализует:
+
+```sh
+# OpenAI
+faicode --provider openai --api-endpoint https://api.openai.com/v1 \
+        --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
+
+# OpenRouter
+faicode --provider openai --api-endpoint https://openrouter.ai/api/v1 \
+        --api-key "$OPENROUTER_API_KEY" --model openai/gpt-4o-mini
+
+# Ollama / LM Studio / llama.cpp / vLLM локально (ключ не нужен)
+faicode --provider openai --api-endpoint http://localhost:11434/v1 --model llama3.1
+```
+
+`--api-endpoint` принимает и базовый URL (`…/v1` — суффикс
+`/chat/completions` добавляется автоматически), и полный эндпоинт. Если сервер
+поддерживает стрим, ответ читается по SSE; если он вернул обычный JSON —
+ответ разбирается и так. Неизвестный `--provider` — ошибка CLI; неизвестное
+значение в файле или env игнорируется.
 
 ## 🗺️ Карта кода
 
@@ -205,7 +262,10 @@ src/
   agent.rs   цикл R2/R3/R5: Model/Tool трейт, многоходовая история, отмена,
              MAX_AGENT_STEPS=40, ретраи=3
   provider.rs GigaChat (R1): OAuth-обмен + настоящий SSE-стрим (Bearer),
-             сборка потокового function_call -> StepResponse::ToolCalls
+             сборка потокового function_call -> StepResponse::ToolCalls,
+             выбор провайдера (build_model)
+  openai.rs  OpenAI-совместимый провайдер: Bearer-ключ, стрим tool_calls,
+             fallback на обычный JSON, маппинг сообщений chat/completions
   tools.rs   read/write/list/bash (R6), песочница workspace (R4), async-резолв
              путей, отказ симлинкам, отмена шелла, лимит вывода 64 КиБ
   tui.rs     TUI-примитивы (R7): 3 зоны, Rounded-рамки, theme.bg, перенос,
@@ -222,20 +282,21 @@ src/
 [`src/main.rs`](src/main.rs)) — по одному на каждое R1–R8:
 
 - 🧪 mock-провайдер и SSE-фикстуры: Bearer-авторизация, нормальный ответ, битый JSON, обрыв стрима, отмена токена до/во время сети, кэш `expires_at` в миллисекундах, сборка function_call
+- 🌐 OpenAI-провайдер: склейка базового URL и полного пути, тело запроса с `tools`, стрим нескольких `tool_calls` по `index`, legacy `function_call`, обычный JSON без стрима, 401 при неверном Bearer, отмена токена, mock-HTTP без сети
 - 📁 песочница R4: `..`-выход, абсолютные пути, симлинки наружу, отказ без паники (в т.ч. через async-резолвер)
 - 🔁 R3: битые аргументы → текст ошибки в результат, ретрай ≤ 3, не паника
 - 🧮 R5/R2: зацикленная модель → выход по лимиту шагов кодом 1; отмена прерывает шаг модели, игнорирующий токен; многоходовая история дописывается корректно
 - 🧰 R6: round-trip write/list, JSON-экранирование имён, отмена шелла реально убивает процесс, маркер лимита вывода
 - 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, заливка фона, автопрокрутка, клампинг курсора, Ctrl-C восстанавливает терминал, Ctrl-T обходит все шесть тем по кругу
 - 🧾 R8: `cargo test` сам собирает актуальный `target/debug/faicode` и гоняет его без сети/секретов: пустой client_id → код 1 c одной JSON-строкой, битый флаг → код 1, `--help`/`--version` → код 0; headless с пустым промптом → код 1
-- ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, `FAI_CONFIG`, NaN temperature / нулевой timeout отвергаются, workspace пуст до `load`, имена тем и алиасы нормализуются, неизвестная тема игнорируется
+- ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, `FAI_CONFIG`, NaN temperature / нулевой timeout отвергаются, workspace пуст до `load`, имена тем и алиасы нормализуются, неизвестная тема игнорируется, алиасы провайдера и дефолты OpenAI не затирают явные endpoint/model
 - 🧠 session: ограничение истории сохраняет целые ходы; TUI игнорирует устаревшие результаты отменённых прогонов
 
 ## 📦 Публикация
 
 После `git push` на GitHub динамические плашки загорятся сами:
 
-- **CI** — [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `cargo fmt --check` + `cargo build --all-targets` + `cargo test` на Ubuntu и Windows. Бейдж CI в шапке ведёт на `OWNER/REPO` — после push замени на свой путь (картинка статическая «cargo test» уже показывает 96 passed, так что README не битый и до этого).
+- **CI** — [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `cargo fmt --check` + `cargo build --all-targets` + `cargo test` на Ubuntu и Windows. Бейдж CI в шапке ведёт на `OWNER/REPO` — после push замени на свой путь (картинка статическая «cargo test» уже показывает 107 passed, так что README не битый и до этого).
 - **crates.io / docs.rs** — загорятся после `cargo publish` (бейджи уже канонические).
 
 ## 📄 Лицензия

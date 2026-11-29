@@ -17,7 +17,6 @@
 //! блокирующего IO в async.
 
 use std::io;
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentError, Message};
 use crate::config::Config;
-use crate::provider::GigaChatProvider;
+use crate::provider::build_model;
 use crate::session::Session;
 use crate::tools::Tools;
 use crate::tui;
@@ -66,7 +65,7 @@ async fn run_agent_request(
     history: Vec<Message>,
     token: &CancellationToken,
 ) -> Result<ConversationDone, String> {
-    let model = Arc::new(GigaChatProvider::from_config(config));
+    let model = build_model(config).map_err(|e| format!("provider: {e}"))?;
     let tools = Tools::new(config.workspace.clone()).tools();
     let agent = Agent::new(model, tools);
     let mut messages = history;
@@ -208,10 +207,11 @@ impl UiState {
     }
 }
 
-/// Статус в простое: модель, workspace и доступные клавиши.
+/// Статус в простое: провайдер, модель, workspace и доступные клавиши.
 fn idle_status(config: &Config) -> String {
     format!(
-        "ready · {} · {} · Ctrl-T theme · Ctrl-L clear · Esc exit",
+        "ready · {} · {} · {} · Ctrl-T theme · Ctrl-L clear · Esc exit",
+        config.provider,
         config.model,
         config.workspace.display()
     )

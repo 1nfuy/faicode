@@ -451,6 +451,17 @@ impl GigaChatProvider {
     }
 }
 
+/// Провайдер из настроек: `gigachat` (по умолчанию) или `openai` — любой
+/// OpenAI-совместимый chat/completions (`config.provider` уже канонизирован
+/// при загрузке). Ошибка — текст для CLI/headless, не паника.
+pub fn build_model(config: &crate::config::Config) -> std::result::Result<Arc<dyn Model>, String> {
+    match config.provider.as_str() {
+        "gigachat" => Ok(Arc::new(GigaChatProvider::from_config(config))),
+        "openai" => Ok(Arc::new(crate::openai::OpenAiProvider::from_config(config))),
+        other => Err(format!("unknown provider: {other}")),
+    }
+}
+
 /// Итог разбора SSE-строки.
 enum SseLine {
     Continue,
@@ -633,8 +644,10 @@ fn request_messages(messages: &[Message]) -> Vec<Value> {
     out
 }
 
-/// Описания инструментов R6 для function calling GigaChat.
-fn function_specs() -> Value {
+/// Описания инструментов R6 для function calling GigaChat. Общие для всех
+/// провайдеров: OpenAI-совместимый оборачивает каждый элемент в
+/// `{"type":"function","function":...}`.
+pub(crate) fn function_specs() -> Value {
     json!([
         {
             "name": "read",
@@ -707,7 +720,7 @@ fn unix_secs() -> u64 {
 /// UUID-подобный идентификатор запроса (RqUID) и синтетический id вызова
 /// тула: формат 8-4-4-4-12, version 4, variant RFC 4122. Без внешних крейтов;
 /// энтропия — наносекунды + pid + счётчик (не секрет, только уникальность).
-fn uuid_like() -> String {
+pub(crate) fn uuid_like() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);

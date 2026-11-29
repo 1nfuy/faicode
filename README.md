@@ -1,11 +1,11 @@
 # faicode
 
 **A coding agent in your terminal.** Rust TUI with three live zones, a real
-agent loop on top of **GigaChat** (OAuth + SSE streaming), workspace-guarded
-tools, and a scriptable headless mode.
+agent loop on top of **GigaChat** (OAuth + SSE) or **any OpenAI-compatible
+chat/completions API**, workspace-guarded tools, and a scriptable headless mode.
 
 <p>
-  <img src="https://img.shields.io/badge/tests-96%20passing-brightgreen" alt="tests: 96 passing">
+  <img src="https://img.shields.io/badge/tests-107%20passing-brightgreen" alt="tests: 107 passing">
   <img src="https://img.shields.io/badge/rust-edition%202021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational" alt="platforms: Windows, Linux, macOS">
@@ -57,8 +57,11 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
 
 - **Live agent loop** — the model can call `read`, `write`, `list` and `bash`,
   see the results, and continue until the task is done (max 40 steps).
-- **Real streaming** — GigaChat is consumed as SSE chunks, including
-  incrementally assembled `function_call` arguments. Text appears as it arrives.
+- **Two providers** — GigaChat (OAuth + its `function_call` streaming) and any
+  OpenAI-compatible chat/completions server (OpenAI, OpenRouter, Ollama, LM
+  Studio, vLLM, llama.cpp). Pick one with `--provider openai`.
+- **Real streaming** — responses are consumed as SSE chunks, including
+  incrementally assembled tool-call arguments. Text appears as it arrives.
 - **Three-zone TUI** — log, status and input with Rounded borders; six palettes
   (FAI MSU light/dark, lavender, warm paper, midnight, Nord) live only in
   `src/theme.rs`, and Ctrl-T cycles them.
@@ -72,14 +75,16 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
   agent.
 - **Async all the way down** — tokio for HTTP, files, processes, stdin and
   signals; no blocking IO in async paths.
-- **Offline test suite** — 96 tests, including acceptance tests that run the
+- **Offline test suite** — 107 tests, including acceptance tests that run the
   actual binary; no network or credentials required.
 
 ## Requirements
 
 - A recent stable Rust toolchain (edition 2021). No system OpenSSL: TLS is
   `rustls`.
-- GigaChat API credentials: `client_id` and `client_secret`.
+- One of: GigaChat credentials (`client_id` + `client_secret`), or an
+  OpenAI-compatible endpoint (base URL or full `/chat/completions` URL) plus an
+  API key if that server requires one.
 - A terminal at least **12×10**; 80×24 or larger is comfortable.
 
 ## Install
@@ -107,6 +112,16 @@ faicode "explain the agent loop"          # positional prompt, auto-submitted
 faicode --headless "list the files in src"   # one JSON line, then exit
 ```
 
+OpenAI-compatible provider (OpenAI, OpenRouter, Ollama, LM Studio, vLLM…):
+
+```sh
+faicode --provider openai --api-endpoint https://api.openai.com/v1 \
+        --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
+
+# local server without a key
+faicode --provider openai --api-endpoint http://localhost:11434/v1 --model llama3.1
+```
+
 Windows PowerShell:
 
 ```powershell
@@ -128,6 +143,7 @@ faicode
 faicode "review src/tools.rs"
 faicode --prompt "write a test for resolve_within" --workspace ./project
 faicode --model GigaChat --theme midnight
+faicode --provider openai --api-endpoint http://localhost:1234/v1 --model local
 ```
 
 Zones:
@@ -135,7 +151,7 @@ Zones:
 | Zone | What it shows |
 |---|---|
 | **log** | ASCII banner on start, `▸` requests, `◯` model answers, `✖` errors; long lines wrap and the view follows the newest line |
-| **status** | idle: `ready · model · workspace · Ctrl-T theme · Ctrl-L clear · Esc exit`; running: spinner, current phase and elapsed seconds |
+| **status** | idle: `ready · provider · model · workspace · Ctrl-T theme · Ctrl-L clear · Esc exit`; running: spinner, current phase and elapsed seconds |
 | **input** | the prompt you are typing (512 characters max), cursor placed where you type |
 
 Keys:
@@ -192,11 +208,13 @@ Priority: **CLI flags > environment (`FAI_*`) > config file > defaults.**
 
 | Environment variable | CLI flag | File key | Default | Purpose |
 |---|---|---|---|---|
+| `FAI_PROVIDER` | `--provider NAME` | `provider` | `gigachat` | `gigachat` or `openai` (any OpenAI-compatible chat/completions; aliases `sber`, `openai-compatible`, `compatible`) |
+| `FAI_API_KEY` | `--api-key KEY` | `api_key` | — | Bearer key for the OpenAI-compatible provider; empty = no `Authorization` header |
 | `FAI_CLIENT_ID` | `--client-id ID` | `client_id` | — | OAuth application id for GigaChat |
 | `FAI_CLIENT_SECRET` | `--client-secret SECRET` | `client_secret` | — | OAuth application secret (Basic auth in the token exchange) |
 | `FAI_AUTH_ENDPOINT` | `--auth-endpoint URL` | `auth_endpoint` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
-| `FAI_API_ENDPOINT` | `--api-endpoint URL` | `api_endpoint` | `https://gigachat.devices.sberbank.ru/api/v1/chat/completions` | SSE `chat/completions` endpoint |
-| `FAI_MODEL` | `--model NAME` | `model` | `GigaChat-Pro` | Model name in the request body |
+| `FAI_API_ENDPOINT` | `--api-endpoint URL` | `api_endpoint` | GigaChat `…/chat/completions` when `gigachat`; OpenAI `https://api.openai.com/v1/chat/completions` when `openai` | Base URL (`https://host/v1`) or full `chat/completions` URL |
+| `FAI_MODEL` | `--model NAME` | `model` | `GigaChat-Pro` (`gigachat`) / `gpt-4o-mini` (`openai`) | Model name in the request body |
 | `FAI_TEMPERATURE` | `--temperature N` | `temperature` | `0.7` | Generation temperature, `0.0`–`2.0` |
 | `FAI_TIMEOUT_SECS` | `--timeout SECS` | `timeout_secs` | `120` | Per-request network timeout; must be greater than zero |
 | `FAI_LEEWAY_SECS` | `--leeway SECS` | `leeway_secs` | `120` | Refresh the token this many seconds before expiry |
@@ -210,14 +228,53 @@ then `$HOME/.fai/config` (`%USERPROFILE%\.fai\config` on Windows).
 Format: `key = value` lines; `#` and `;` start comments; values may be quoted.
 
 ```ini
+# GigaChat (default)
+provider = gigachat
 client_id = "..."
 client_secret = "..."
 model = GigaChat-Pro
+
+# or any OpenAI-compatible server
+# provider = openai
+# api_endpoint = https://api.openai.com/v1
+# api_key = "..."
+# model = gpt-4o-mini
+
 temperature = 0.7
 timeout_secs = 120
 workspace = .
 theme = midnight
 ```
+
+The config file may contain an API key: keep it out of version control
+(`~/.fai/config` or an untracked `fai.conf`), or use `FAI_API_KEY` /
+`--api-key` instead.
+
+### Providers
+
+`--provider gigachat` (default) speaks GigaChat's OAuth + `function_call`
+dialect. `--provider openai` speaks the OpenAI chat/completions dialect
+(`tools`/`tool_calls`, `role: tool`) and works with any server that implements
+it:
+
+```sh
+# OpenAI
+faicode --provider openai --api-endpoint https://api.openai.com/v1 \
+        --api-key "$OPENAI_API_KEY" --model gpt-4o-mini
+
+# OpenRouter
+faicode --provider openai --api-endpoint https://openrouter.ai/api/v1 \
+        --api-key "$OPENROUTER_API_KEY" --model openai/gpt-4o-mini
+
+# Ollama / LM Studio / llama.cpp / vLLM on this machine (no key needed)
+faicode --provider openai --api-endpoint http://localhost:11434/v1 --model llama3.1
+```
+
+`--api-endpoint` accepts either a base URL (`…/v1`, the suffix
+`/chat/completions` is added) or the full endpoint. Streaming is used when the
+server supports it; if it answers with a plain JSON completion instead, that
+reply is parsed too. Unknown `--provider` values are a CLI error; an unknown
+value in the config file or environment is ignored.
 
 ### Themes
 
@@ -250,7 +307,7 @@ the program prints a JSON error line and exits with code `1`.
 prompt
   │
   ▼
-model step on GigaChat ── OAuth token (cached) + SSE stream
+model step ── GigaChat (OAuth, cached) or OpenAI-compatible (Bearer) + SSE stream
   │
   ├─ text ───────────────────────────────▶ answer, done
   │
@@ -262,12 +319,17 @@ model step on GigaChat ── OAuth token (cached) + SSE stream
      tool results ──▶ next model step (max 40 steps)
 ```
 
-- **OAuth (R1):** Basic auth with `client_id:client_secret`, a UUID `RqUID`,
-  `scope=GIGACHAT_API_PERS`; the token is cached until `expires_at` (milliseconds)
-  minus the configurable leeway.
+- **GigaChat auth (R1):** Basic auth with `client_id:client_secret`, a UUID
+  `RqUID`, `scope=GIGACHAT_API_PERS`; the token is cached until `expires_at`
+  (milliseconds) minus the configurable leeway.
+- **OpenAI-compatible auth:** `Authorization: Bearer <api_key>` (omitted when
+  the key is empty, so local servers work); the endpoint is a base URL or a
+  full `/chat/completions` path.
 - **Streaming (R1):** SSE `data:` chunks are decoded incrementally; `[DONE]`
-  ends the stream. Function-call name and argument deltas are accumulated into
-  a complete tool call.
+  ends the stream. Tool-call name and argument deltas are accumulated into
+  complete calls (GigaChat `function_call` and OpenAI `tool_calls`, several
+  calls distinguished by `index`). A plain JSON completion is accepted as a
+  fallback.
 - **Tool loop (R2/R3/R5):** the agent appends assistant/tool messages and keeps
   going until the model returns plain text or the 40-step limit is reached.
   Broken tool arguments are fed back as an error result, up to 3 attempts.
@@ -298,7 +360,7 @@ model step on GigaChat ── OAuth token (cached) + SSE stream
 
 | # | Requirement | Where |
 |---|---|---|
-| R1 | GigaChat OAuth and SSE streaming by chunks | `src/provider.rs` |
+| R1 | GigaChat OAuth and SSE streaming by chunks (plus any OpenAI-compatible chat/completions) | `src/provider.rs`, `src/openai.rs` |
 | R2 | Loop “tool call → result → continuation” | `src/agent.rs`, `src/app.rs`, `src/session.rs` |
 | R3 | Broken JSON arguments → retry with error text, max 3, no panic | `src/agent.rs` |
 | R4 | Path outside the workspace or escaping symlink → refusal | `src/tools.rs` |
@@ -317,7 +379,10 @@ src/
   app.rs      live TUI loop: select! over keys, agent completion and spinner;
               dialog history, stale-result guard, Ctrl-C/T/L/U
   agent.rs    R2/R3/R5: model/tool traits, multi-turn loop, 40 steps, 3 retries
-  provider.rs R1: GigaChat OAuth, SSE text streaming, function-call assembly
+  provider.rs R1: GigaChat OAuth, SSE streaming, function-call assembly,
+              provider selection (build_model)
+  openai.rs   OpenAI-compatible provider: Bearer auth, tool_calls streaming,
+              plain-JSON fallback, provider-agnostic message mapping
   tools.rs    R4/R6: read/write/list/bash, async path resolution, output cap
   tui.rs      R7 primitives: three zones, Rounded borders, wrap, autoscroll,
               cursor, background fill, terminal restore
@@ -333,7 +398,7 @@ src/
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --all-targets          # 96 tests: 87 unit + 9 binary acceptance
+cargo test --all-targets          # 107 tests: 98 unit + 9 binary acceptance
 cargo build --release
 ```
 

@@ -15,9 +15,8 @@
 //! Ctrl-C is tokio::signal. No unwrap/expect. Colors only in src/theme.rs.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use faicode::config::CliOverrides;
+use faicode::config::{normalize_provider, CliOverrides, PROVIDERS};
 use faicode::theme::{normalize_theme_name, THEME_NAMES};
 use faicode::{format_headless_error, run_app, run_headless, HeadlessOutput};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +37,10 @@ struct CliArgs {
     workspace: Option<PathBuf>,
     /// Путь к конфиг-файлу настроек (провайдер и прочее).
     config_file: Option<PathBuf>,
+    /// Провайдер: `gigachat` (по умолчанию) или `openai`.
+    provider: Option<String>,
+    /// Bearer-ключ OpenAI-совместимого провайдера.
+    api_key: Option<String>,
     /// OAuth client_id (R1, приоритет CLI над env/файлом).
     client_id: Option<String>,
     /// OAuth client_secret (R1, приоритет CLI над env/файлом).
@@ -115,6 +118,17 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
             "--config" => {
                 args.config_file = Some(PathBuf::from(flag_value(&mut iter, "--config")?));
             }
+            "--provider" => {
+                let raw = flag_value(&mut iter, "--provider")?;
+                let name = normalize_provider(&raw).ok_or_else(|| {
+                    format!(
+                        "{BIN_NAME}: --provider должен быть одним из: {}",
+                        PROVIDERS.join(", ")
+                    )
+                })?;
+                args.provider = Some(name.to_string());
+            }
+            "--api-key" => args.api_key = Some(flag_value(&mut iter, "--api-key")?),
             "--client-id" => args.client_id = Some(flag_value(&mut iter, "--client-id")?),
             "--client-secret" => {
                 args.client_secret = Some(flag_value(&mut iter, "--client-secret")?);
@@ -188,6 +202,8 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
 /// Переопределения CLI из разобранных аргументов для сборки конфига.
 fn cli_overrides(args: &CliArgs) -> CliOverrides {
     CliOverrides {
+        provider: args.provider.clone(),
+        api_key: args.api_key.clone(),
         client_id: args.client_id.clone(),
         client_secret: args.client_secret.clone(),
         auth_endpoint: args.auth_endpoint.clone(),
@@ -230,8 +246,15 @@ async fn read_prompt_from_stdin() -> String {
 /// собран (провайдер из настроек), workspace из конфига. Одна JSON-строка и
 /// код возврата 0 / 1 / 3, никогда не паника и не зависание.
 async fn run_headless_mode(config: &faicode::config::Config, prompt: String) -> HeadlessOutput {
-    let model: Arc<dyn faicode::agent::Model> =
-        Arc::new(faicode::GigaChatProvider::from_config(config));
+    let model = match faicode::provider::build_model(config) {
+        Ok(model) => model,
+        Err(e) => {
+            return HeadlessOutput {
+                json: format_headless_error(&format!("provider: {e}")),
+                code: 1,
+            };
+        }
+    };
     let token = CancellationToken::new();
     // Ctrl-C (R8, по аналогии с R7): отмена токена -> чистый выход кодом 3.
     // Сигнал не поддерживается/вне TTY — просто не срабатывает, не ошибка.
@@ -300,11 +323,14 @@ async fn main() {
         write_stream(
             "faicode — TUI agent (R7) with headless mode (R8)\n\
              usage: faicode [--tui | --headless] [--prompt TEXT] [--workspace PATH]\n\
-                            [--config PATH] [--client-id ID] [--client-secret SECRET]\n\
+                            [--config PATH] [--provider gigachat|openai] [--api-key KEY]\n\
+                            [--client-id ID] [--client-secret SECRET]\n\
                             [--auth-endpoint URL] [--api-endpoint URL] [--model NAME]\n\
                             [--temperature N] [--timeout SECS] [--leeway SECS]\n\
                             [--theme fai|violet|paper|fai-dark|midnight|nord]\n\
                             [--help] [--version]\n\
+             providers: gigachat (default) or openai — any OpenAI-compatible\n\
+             chat/completions endpoint (--api-endpoint, --api-key, --model).\n\
              TUI by default; Ctrl-T cycles themes. --headless prints one JSON\n\
              line to stdout {\"result\":\"...\"} / {\"error\":\"...\"}; if both\n\
              --tui and --headless are given, --tui wins.\n\
@@ -406,6 +432,10 @@ mod tests {
     fn r8_parse_tokens_settings_flags_parse_without_panic() {
         let args = parse_tokens(&[
             "--tui".to_string(),
+            "--provider".to_string(),
+            "openai".to_string(),
+            "--api-key".to_string(),
+            "sk-test".to_string(),
             "--client-id".to_string(),
             "cid".to_string(),
             "--client-secret".to_string(),
@@ -427,6 +457,8 @@ mod tests {
         ])
         .unwrap();
         assert!(args.tui);
+        assert_eq!(args.provider, Some("openai".to_string()));
+        assert_eq!(args.api_key, Some("sk-test".to_string()));
         assert_eq!(args.client_id, Some("cid".to_string()));
         assert_eq!(args.client_secret, Some("sec".to_string()));
         assert_eq!(args.model, Some("GigaChat".to_string()));
@@ -438,6 +470,17 @@ mod tests {
         let err = parse_tokens(&["--theme".to_string(), "solarized-neon".to_string()]).unwrap_err();
         assert!(err.contains("--theme"), "unknown theme rejected: {err}");
         assert!(err.contains("midnight"));
+
+        let err = parse_tokens(&["--provider".to_string(), "gemini".to_string()]).unwrap_err();
+        assert!(
+            err.contains("--provider"),
+            "unknown provider rejected: {err}"
+        );
+        assert!(err.contains("openai"));
+        let err = parse_tokens(&["--provider".to_string()]).unwrap_err();
+        assert!(err.contains("--provider требует значение"));
+        let err = parse_tokens(&["--api-key".to_string()]).unwrap_err();
+        assert!(err.contains("--api-key требует значение"));
 
         let err = parse_tokens(&["--temperature".to_string(), "abc".to_string()]).unwrap_err();
         assert!(err.contains("--temperature требует число"));
