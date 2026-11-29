@@ -1,12 +1,12 @@
-# 🤖 fai
+# 🤖 faicode
 
 <p>
   <!-- состояние -->
   <a href="https://github.com/OWNER/REPO/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-cargo%20test-brightgreen?logo=githubactions&label=CI" alt="CI: cargo test"></a>
   <img src="https://img.shields.io/badge/status-active-brightgreen" alt="status: active">
   <!-- публикация (загорятся после push/publish) -->
-  <a href="https://crates.io/crates/fai"><img src="https://img.shields.io/crates/v/fai" alt="crates.io version"></a>
-  <a href="https://docs.rs/fai"><img src="https://img.shields.io/docsrs/fai" alt="docs.rs"></a>
+  <a href="https://crates.io/crates/faicode"><img src="https://img.shields.io/crates/v/faicode" alt="crates.io version"></a>
+  <a href="https://docs.rs/faicode"><img src="https://img.shields.io/docsrs/faicode" alt="docs.rs"></a>
   <!-- стек и контракт -->
   <img src="https://img.shields.io/badge/rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT">
@@ -17,14 +17,16 @@
 </p>
 
 > **TUI-агент на Rust**: три зоны (лог / ввод / статус) с Rounded-рамками и
-> цветами из палитры FAI. Ввод уходит в живой агентский цикл «модель → вызов
-> тула → результат → продолжение» поверх провайдера **GigaChat** (OAuth +
-> SSE-стрим по кускам), инструменты read/write/list/bash заперты в песочнице
-> workspace, Ctrl-C отменяет запрос и восстанавливает терминал. Скорость —
-> async Rust (tokio): ни одного блокирующего IO в async-пути.
+> цветами из палитры FAI. Фон каждой зоны залит цветом темы — текст читаем на
+> светлой и тёмной палитре, набираемый промпт виден сразу в зоне «ввод». Ввод
+> уходит в живой агентский цикл «модель → вызов тула → результат → продолжение»
+> поверх провайдера **GigaChat** (OAuth + SSE-стрим по кускам), инструменты
+> read/write/list/bash заперты в песочнице workspace, Ctrl-C отменяет запрос и
+> восстанавливает терминал. Скорость — async Rust (tokio): ни одного
+> блокирующего IO в async-пути.
 >
 > Headless-режим (`--headless`) остался: одна JSON-строка в stdout и коды
-> возврата 0 / 1 / 3. Один крейт, без workspace. Бинарник — `fai`.
+> возврата 0 / 1 / 3. Один крейт, без workspace. Бинарник — `faicode`.
 
 ---
 
@@ -44,27 +46,30 @@
 Принципы (`AGENTS.md`): никаких `unwrap`/`expect` вне тестов, никакого
 блокирующего IO в async (только `tokio::fs` / `tokio::process` / `tokio::io`),
 цвета — только в `src/theme.rs`, отмена — `CancellationToken`. Не понял
-требование — остановился и спросил.
+требование — остановился и спросил. Фон зон и текста заливается `theme.bg` в
+[`src/tui.rs`](src/tui.rs) (`draw`), чтобы никакая клетка не оставалась
+«терминально-чёрной» (тёмный текст на чёрном фоне нечитаем).
 
 ## 🚀 Быстрый старт
 
 ```sh
-cargo build   # target/debug/fai
+cargo build   # target/debug/faicode
 cargo test    # 60 тестов: unit + приёмочные на бинарнике
 ```
 
 ### TUI (режим по умолчанию)
 
 ```sh
-fai                       # запуск TUI, ввод промпта в нижней зоне
-fai "привет"              # позиционный аргумент — автоотправка при старте
-fai --prompt "привет"     # то же через флаг
-FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... fai   # провайдер настроен из env
+faicode                       # запуск TUI, ввод промпта в нижней зоне
+faicode "привет"              # позиционный аргумент — автоотправка при старте
+faicode --prompt "привет"     # то же через флаг
+FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... faicode   # провайдер настроен из env
 ```
 
-Зоны (R7): **лог** (всё доступное место сверху), **статус** (строка над
-вводом), **ввод** (последняя строка). Ответ модели дописывается в лог с `◯ `,
-запрос — с `▸ `, ошибки — с `✖ `.
+Зоны (R7): **лог** (всё доступное место сверху; при старте — ASCII-баннер
+faicode), **статус** (строка над вводом), **ввод** (последняя строка — набираемый
+текст виден сразу, акцентный цвет на фоне темы). Ответ модели дописывается в
+лог с `◯ `, запрос — с `▸ `, ошибки — с `✖ `.
 
 Клавиши:
 
@@ -76,17 +81,17 @@ FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... fai   # провайдер настро�
 | Esc | выход (восстанавливает терминал) |
 | Ctrl-C | отмена текущего запроса (терминал остаётся); в простое — выход с восстановлением терминала (R7) |
 | Ctrl-T | переключить светлая/тёмная тема (hex-значения только из `src/theme.rs`) |
-| Ctrl-L | очистить лог |
+| Ctrl-L | очистить лог (баннер возвращается) |
 | Ctrl-U | очистить ввод |
 
 ### Headless (`--headless`, R8)
 
 ```sh
-fai --headless --prompt "скажи привет" --workspace .
-echo "скажи привет" | fai --headless
-fai --headless "скажи привет"
-fai --headless --help        # код 0, текст в stdout
-fai --headless --version
+faicode --headless --prompt "скажи привет" --workspace .
+echo "скажи привет" | faicode --headless
+faicode --headless "скажи привет"
+faicode --headless --help        # код 0, текст в stdout
+faicode --headless --version
 ```
 
 stdout headless-прогона — ровно одна JSON-строка:
@@ -97,44 +102,45 @@ stdout headless-прогона — ровно одна JSON-строка:
 {"error":"cancelled"} # отмена -> код 3
 ```
 
-## ⚙️ Настройки провайдера (и не только)
+## ⚙️ Настройки провайдера (и не только): за что отвечает каждая переменная
 
 Приоритет: **CLI-флаги > env (`FAI_*`) > конфиг-файл > дефолты.**
 
-| Флаг | Env | Ключ файла | По умолчанию |
-|---|---|---|---|
-| `--client-id ID` | `FAI_CLIENT_ID` | `client_id` | — |
-| `--client-secret SECRET` | `FAI_CLIENT_SECRET` | `client_secret` | — |
-| `--auth-endpoint URL` | `FAI_AUTH_ENDPOINT` | `auth_endpoint` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` |
-| `--api-endpoint URL` | `FAI_API_ENDPOINT` | `api_endpoint` | `https://gigachat.devices.sberbank.ru/api/v1/chat/completions` |
-| `--model NAME` | `FAI_MODEL` | `model` | `GigaChat-Pro` |
-| `--temperature N` | `FAI_TEMPERATURE` | `temperature` | `0.7` |
-| `--timeout SECS` | `FAI_TIMEOUT_SECS` | `timeout_secs` | `120` |
-| `--leeway SECS` | `FAI_LEEWAY_SECS` | `leeway_secs` | `120` |
-| `--workspace PATH` | `FAI_WORKSPACE` | `workspace` | текущий каталог |
-| `--theme light\|dark` | `FAI_THEME` | `theme` | `light` |
-| `--config PATH` | `FAI_CONFIG` | — | `./fai.conf`, `~/.fai/config` |
+| Переменная окружения | Флаг CLI | Ключ файла | За что отвечает | По умолчанию |
+|---|---|---|---|---|
+| `FAI_CLIENT_ID` | `--client-id ID` | `client_id` | OAuth `client_id` GigaChat: идентификатор приложения, которым подписывается обмен токена (R1). Без него провайдер честно падает `{"error":"oauth: ..."}` кодом 1 | — |
+| `FAI_CLIENT_SECRET` | `--client-secret SECRET` | `client_secret` | OAuth `client_secret` GigaChat: секрет приложения в паре с client_id для Basic-auth при обмене токена (R1) | — |
+| `FAI_AUTH_ENDPOINT` | `--auth-endpoint URL` | `auth_endpoint` | URL OAuth-эндпоинта, куда уходит POST с `grant_type`/scope для получения `access_token` (R1) | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` |
+| `FAI_API_ENDPOINT` | `--api-endpoint URL` | `api_endpoint` | URL SSE-эндпоинта `chat/completions`, откуда стримятся куски текста (R1) | `https://gigachat.devices.sberbank.ru/api/v1/chat/completions` |
+| `FAI_MODEL` | `--model NAME` | `model` | Имя модели в теле запроса `chat/completions` (R1) | `GigaChat-Pro` |
+| `FAI_TEMPERATURE` | `--temperature N` | `temperature` | `temperature` в теле запроса (R1): 0.0–2.0, креативность генерации | `0.7` |
+| `FAI_TIMEOUT_SECS` | `--timeout SECS` | `timeout_secs` | Таймаут одного сетевого запроса reqwest (R1/R8): рвёт зависшее соединение чистым `Err`, не зависание | `120` |
+| `FAI_LEEWAY_SECS` | `--leeway SECS` | `leeway_secs` | Запас до истечения токена (сек), при котором `ensure_token` обновляет токен заранее (R1) | `120` |
+| `FAI_WORKSPACE` | `--workspace PATH` | `workspace` | Корень песочницы инструментов (R4): read/write/list/bash работают только внутри; путь вне или симлинк наружу → отказ | текущий каталог |
+| `FAI_THEME` | `--theme light\|dark` | `theme` | Тема TUI (R7): hex-значения палитры берутся только из `src/theme.rs`, здесь лишь выбор светлая/тёмная | `light` |
+| `FAI_CONFIG` | `--config PATH` | — | Явный путь к конфиг-файлу настроек (обходит поиск `./fai.conf` и `~/.fai/config`) | — |
 
-Формат файла (`fai.conf` / `~/.fai/config`): строки `ключ = значение`,
-комментарии `#`/`;`, значения можно в кавычках. Без `client_id`/`client_secret`
-провайдер честно падает `{"error":"oauth: ..."}` кодом 1 — не паника и не
-зависание (таймаут reqwest рвёт зависший сетевой шаг, лимит R5 рвёт
-зацикленную модель).
+Формат файла (`fai.conf` рядом с запуском, `~/.fai/config`, или `--config PATH`):
+строки `ключ = значение`, комментарии `#`/`;`, значения можно в кавычках;
+неизвестные ключи и битые числа молча игнорируются (валидные применяются).
+Без `client_id`/`client_secret` провайдер честно падает
+`{"error":"oauth: ..."}` кодом 1 — не паника и не зависание (таймаут reqwest
+рвёт зависший сетевой шаг, лимит R5 рвёт зацикленную модель).
 
 ## 🗺️ Карта кода
 
 ```
 src/
-  main.rs      CLI: TUI по умолчанию / --headless; коды 0/1/3; справка и версия
-  lib.rs       публичные типы крейта (re-export модулей)
-  app.rs       TUI-цикл (R7 + живой агент): события, ввод, отрисовка, Ctrl-C/T/L/U
-  agent.rs     цикл R2/R3/R5: Model/Tool трейт, MAX_AGENT_STEPS=40, ретраи=3
-  provider.rs  GigaChat (R1): OAuth-обмен (настройки из Config) + SSE-стрим chat/completions
-  tools.rs     read/write/list/bash (R6), песочница workspace (R4), отказ симлинкам
-  tui.rs       TUI-примитивы (R7): 3 зоны, Rounded-рамки, Ctrl-C восстанавливает терминал
-  theme.rs     🎨 палитра FAI (ФИИ МГУ): светлая по умолчанию + тёмная — только здесь цвета
-  config.rs    настройки: CLI/env/файл/дефолты (R1/R8)
-  session.rs   состояние диалога и отмена через CancellationToken
+  main.rs    CLI: TUI по умолчанию / --headless; коды 0/1/3; справка и версия; --bin faicode
+  lib.rs     публичные типы крейта (re-export модулей)
+  app.rs     TUI-цикл (R7 + живой агент): события, ввод, отрисовка, Ctrl-C/T/L/U, ASCII-баннер
+  agent.rs   цикл R2/R3/R5: Model/Tool трейт, MAX_AGENT_STEPS=40, ретраи=3
+  provider.rs GigaChat (R1): OAuth-обмен (настройки из Config) + SSE-стрим chat/completions
+  tools.rs   read/write/list/bash (R6), песочница workspace (R4), отказ симлинкам
+  tui.rs     TUI-примитивы (R7): 3 зоны, Rounded-рамки, заливка фона theme.bg, Ctrl-C
+  theme.rs   🎨 палитра FAI (ФИИ МГУ): светлая по умолчанию + тёмная — только здесь цвета
+  config.rs  настройки: CLI/env/файл/дефолты (R1/R8)
+  session.rs состояние диалога и отмена через CancellationToken
 ```
 
 ## 🧪 Тесты
@@ -146,8 +152,8 @@ src/
 - 📁 песочница R4: `..`-выход, абсолютные пути, симлинки наружу, отказ без паники
 - 🔁 R3: битые аргументы → текст ошибки в результат, ретрай ≤ 3, не паника
 - 🧮 R5: зацикленная модель → выход по лимиту шагов кодом 1, не зависание (тест с таймаутом)
-- 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, Ctrl-C восстанавливает терминал
-- 🧾 R8: `cargo test` сам собирает актуальный `target/debug/fai` и гоняет его без сети/секретов: пустой client_id → код 1 c одной JSON-строкой, битый флаг → код 1, `--help`/`--version` → код 0; плюс headless с пустым промптом → код 1
+- 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, заливка фона, Ctrl-C восстанавливает терминал
+- 🧾 R8: `cargo test` сам собирает актуальный `target/debug/faicode` и гоняет его без сети/секретов: пустой client_id → код 1 c одной JSON-строкой, битый флаг → код 1, `--help`/`--version` → код 0; headless с пустым промптом → код 1
 - ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, workspace пуст до `load`
 
 ## 📦 Публикация

@@ -1,5 +1,5 @@
-//! fai — TUI-агент (R7) с headless-режимом (R8): JSON в stdout, коды возврата
-//! 0 / 1 / 3.
+//! faicode — TUI-агент (R7) с headless-режимом (R8): JSON в stdout, коды
+//! возврата 0 / 1 / 3.
 //!
 //! Основной режим — TUI (R7): три зоны (лог / ввод / статус), Rounded-рамки,
 //! цвета из theme, Ctrl-C восстанавливает терминал; ввод уходит в агентский
@@ -17,12 +17,12 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fai::config::CliOverrides;
-use fai::{format_headless_error, run_app, run_headless, HeadlessOutput};
+use faicode::config::CliOverrides;
+use faicode::{format_headless_error, run_app, run_headless, HeadlessOutput};
 use tokio_util::sync::CancellationToken;
 
 /// Имя бинарника для сообщений об ошибках разбора CLI (R8).
-const BIN_NAME: &str = "fai";
+const BIN_NAME: &str = "faicode";
 
 /// Разобранные аргументы CLI.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -202,8 +202,9 @@ async fn read_prompt_from_stdin() -> String {
 /// Прочее headless-прогона (R8) — общий путь для `--headless`: конфиг уже
 /// собран (провайдер из настроек), workspace из конфига. Одна JSON-строка и
 /// код возврата 0 / 1 / 3, никогда не паника и не зависание.
-async fn run_headless_mode(config: &fai::config::Config, prompt: String) -> HeadlessOutput {
-    let model: Arc<dyn fai::agent::Model> = Arc::new(fai::GigaChatProvider::from_config(config));
+async fn run_headless_mode(config: &faicode::config::Config, prompt: String) -> HeadlessOutput {
+    let model: Arc<dyn faicode::agent::Model> =
+        Arc::new(faicode::GigaChatProvider::from_config(config));
     let token = CancellationToken::new();
     // Ctrl-C (R8, по аналогии с R7): отмена токена -> чистый выход кодом 3.
     // Сигнал не поддерживается/вне TTY — просто не срабатывает, не ошибка.
@@ -252,7 +253,7 @@ async fn main() {
     if args.help {
         // Справка — не прогон: текст в stdout, код 0 (R8: 0 — успех).
         println!(
-            "fai — TUI-агент (R7) с headless-режимом (R8)\n\
+            "faicode — TUI-агент (R7) с headless-режимом (R8)\n\
              использование: fai [--tui | --headless] [--prompt ТЕКСТ] [--workspace ПУТЬ]\n\
                             [--config PATH] [--client-id ID] [--client-secret SECRET]\n\
                             [--auth-endpoint URL] [--api-endpoint URL] [--model NAME]\n\
@@ -264,12 +265,12 @@ async fn main() {
         std::process::exit(0);
     }
     if args.version {
-        println!("fai {}\n", env!("CARGO_PKG_VERSION"));
+        println!("faicode {}\n", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
 
     let overrides = cli_overrides(&args);
-    let config = match fai::config::Config::load(&overrides).await {
+    let config = match faicode::config::Config::load(&overrides).await {
         Ok(c) => c,
         Err(message) => {
             let out = HeadlessOutput {
@@ -395,13 +396,13 @@ mod tests {
 
     /// Собрать (актуальный) бинарник fai для bin-тестов R8.
     ///
-    /// `cargo test` не пересобирает dev-артефакт `target/debug/fai.exe`
+    /// `cargo test` не пересобирает dev-артефакт `target/debug/faicode.exe`
     /// (только тестовый бинарник), а `CARGO_BIN_EXE_fai` в unit-тестах самого
     /// bin-крейта cargo не выставляет — поэтому собираем `cargo build --bin
     /// fai` из теста один раз (OnceLock; блокирующий IO в тесте допустим —
     /// запрет касается async-путей, не приёмочных тестов). Падаем с причиной,
     /// если собрать невозможно: тест честно красный, а не «зелёный на старом
-    /// артефакте» (именно старый fai.exe и давал exit 0 вместо 1).
+    /// артефакте» (именно старый faicode.exe и давал exit 0 вместо 1).
     fn fai_bin() -> &'static std::path::PathBuf {
         use std::sync::OnceLock;
 
@@ -411,9 +412,13 @@ mod tests {
             let cand = manifest
                 .join("target")
                 .join("debug")
-                .join(if cfg!(windows) { "fai.exe" } else { "fai" });
+                .join(if cfg!(windows) {
+                    "faicode.exe"
+                } else {
+                    "faicode"
+                });
             let built = std::process::Command::new("cargo")
-                .args(["build", "--bin", "fai"])
+                .args(["build", "--bin", "faicode"])
                 .current_dir(&manifest)
                 .output();
             match built {

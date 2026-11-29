@@ -225,7 +225,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fai"
+name = "faicode"
 version = "0.1.0"
 dependencies = [
  "anyhow",

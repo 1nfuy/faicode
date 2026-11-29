@@ -1,4 +1,4 @@
-//! fai — агентский цикл (R2/R3/R5), провайдер GigaChat (R1), инструменты
+//! faicode — агентский цикл (R2/R3/R5), провайдер GigaChat (R1), инструменты
 //! (R4/R6), TUI (R7), headless-режим (R8). Один крейт, без workspace.
 
 pub mod agent;

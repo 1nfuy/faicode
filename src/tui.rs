@@ -295,10 +295,13 @@ pub fn layout_input_above_status(area: Rect) -> Zones {
 // ---------------------------------------------------------------------------
 
 /// Блок зоны с Rounded-рамкой (R7) и цветом рамки из theme (акцент в заголовке).
+/// Фон блока заливается `theme.bg`, чтобы ни одна клетка зоны не оставалась
+/// «терминально-чёрной» (тёмный текст на чёрном фоне нечитаем).
 pub fn zone_block<'a>(title: &'a str, theme: &Theme) -> Block<'a> {
     Block::new()
         .borders(ROUNDED_BORDERS)
         .border_set(ROUNDED)
+        .style(Style::default().bg(theme.bg))
         .border_style(Style::default().fg(theme.border))
         .title(Line::from(Span::styled(
             title,
@@ -309,7 +312,9 @@ pub fn zone_block<'a>(title: &'a str, theme: &Theme) -> Block<'a> {
 }
 
 /// Отрисовать кадр (R7): три зоны (лог / ввод / статус), Rounded-рамки, цвета
-/// из theme. Используется и в реальном цикле, и в тестах через TestBackend.
+/// из theme; фон всего кадра и каждой зоны залит `theme.bg` — никакой клетки
+/// «терминально-чёрной» не остаётся, текст читаем на обеих палитрах.
+/// Используется и в реальном цикле, и в тестах через TestBackend.
 pub fn draw(
     frame: &mut Frame,
     zones: &Zones,
@@ -318,22 +323,36 @@ pub fn draw(
     input: &str,
     status: &str,
 ) {
+    // Залить весь кадр фоном темы до виджетов (ratatui: Buffer::set_style на
+    // area — все клетки; незакрашенные места иначе остаются чёрными).
+    let area = frame.area();
+    frame
+        .buffer_mut()
+        .set_style(area, Style::default().bg(theme.bg));
     let log_text: Text = if log.is_empty() {
         Text::raw("")
     } else {
         log.iter()
-            .map(|line| Line::from(Span::styled(line.as_str(), Style::default().fg(theme.fg))))
+            .map(|line| {
+                Line::from(Span::styled(
+                    line.as_str(),
+                    Style::default().fg(theme.fg).bg(theme.bg),
+                ))
+            })
             .collect()
     };
     let log_paragraph = Paragraph::new(log_text)
         .block(zone_block("лог", theme))
-        .style(Style::default().fg(theme.fg));
+        .style(Style::default().fg(theme.fg).bg(theme.bg));
+    // Ввод — акцентный текст на фоне темы: набираемый промпт виден сразу, а не
+    // «только после отправки» (тёмно-синий больше не лежит на чёрном).
     let input_paragraph = Paragraph::new(Text::raw(input))
         .block(zone_block("ввод", theme))
-        .style(Style::default().fg(theme.fg));
+        .style(Style::default().fg(theme.emphasis).bg(theme.bg));
+    // Статус — приглушённый текст, но фон залит, строка всегда читается.
     let status_paragraph = Paragraph::new(Text::raw(status))
         .block(zone_block("статус", theme))
-        .style(Style::default().fg(theme.muted));
+        .style(Style::default().fg(theme.muted).bg(theme.bg));
     let inner = |area: Rect| {
         Rect::new(
             area.x + 1,

@@ -23,6 +23,18 @@ use crate::provider::GigaChatProvider;
 use crate::tools::Tools;
 use crate::tui;
 
+/// ASCII-баннер (R7, «красивая надпись на несколько строк»): показывается в
+/// зоне лога при старте, пока туда не ушли первые строки промпта/ответа.
+const FAICODE_BANNER: &[&str] = &[
+    "  ____        _        _                  ",
+    " |  _ \\      (_)      | |                 ",
+    " | |_) |_   _ _ _ __  | | _____ _ __ ___  ",
+    " |  _ <| | | | | '_ \\ | |/ / _ \\ '__/ __| ",
+    " | |_) | |_| | | | | ||   <  __/ |  \\__ \\ ",
+    " |____/ \\__,_|_|_| |_||_|\\_\\___|_|  |___/ ",
+    "                                          ",
+];
+
 /// Событие от агентского таска к циклу отрисовки.
 enum AppEvent {
     /// Запрос завершён: `Ok(текст ответа)` / `Err(текст ошибки)`.
@@ -82,9 +94,9 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
 
     let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<AppEvent>();
 
-    let mut log: Vec<String> = Vec::new();
+    let mut log: Vec<String> = FAICODE_BANNER.iter().map(|s| s.to_string()).collect();
     let mut input = String::new();
-    let mut status = "готов".to_string();
+    let mut status = "готов · Ctrl-T тема · Ctrl-C отмена/выход · Esc выход".to_string();
     let mut running = false;
     let mut run_token: Option<CancellationToken> = None;
     let config = config.clone();
