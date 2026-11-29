@@ -16,7 +16,7 @@ pub use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 pub use ratatui::style::{Color, Modifier, Style};
 pub use ratatui::symbols::border::Set as BorderSet;
 pub use ratatui::text::{Line, Span, Text};
-pub use ratatui::widgets::{Block, Borders, Paragraph};
+pub use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 pub use ratatui::Frame;
 
 use std::io::{self, stdout};
@@ -220,17 +220,28 @@ pub fn zone_rect(area: Rect, zone: Zone) -> Rect {
     layout(area).rect(zone)
 }
 
+/// Минимальная высота зоны с Rounded-рамкой (R7): верхняя рамка, строка
+/// содержимого и нижняя рамка.
+pub const ZONE_BORDERED_HEIGHT: u16 = 3;
+
+/// Минимальный размер терминала, при котором три зоны ещё читаемы (R7):
+/// рамка лога + две рамки по три строки.
+pub const MIN_TERMINAL_WIDTH: u16 = 12;
+pub const MIN_TERMINAL_HEIGHT: u16 = 4 + ZONE_BORDERED_HEIGHT * 2;
+
 /// Разбить область на три зоны (R7): лог / статус / ввод сверху вниз.
 ///
-/// Лог занимает всё доступное место (`Min(1)`), статус и ввод — по одной
-/// строке внизу. Сумма высот зон равна высоте исходной области.
+/// Лог занимает всё доступное место (`Min(3)`), статус и ввод — по три
+/// строки внизу: у каждой зоны своя Rounded-рамка, поэтому одной строки
+/// недостаточно (рамка съела бы саму строку и текст был бы невидим).
+/// Сумма высот зон равна высоте исходной области.
 pub fn layout(area: Rect) -> Zones {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Min(ZONE_BORDERED_HEIGHT),
+            Constraint::Length(ZONE_BORDERED_HEIGHT),
+            Constraint::Length(ZONE_BORDERED_HEIGHT),
         ])
         .split(area);
     Zones {
@@ -278,9 +289,9 @@ pub fn layout_input_above_status(area: Rect) -> Zones {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Min(ZONE_BORDERED_HEIGHT),
+            Constraint::Length(ZONE_BORDERED_HEIGHT),
+            Constraint::Length(ZONE_BORDERED_HEIGHT),
         ])
         .split(area);
     Zones {
@@ -311,9 +322,75 @@ pub fn zone_block<'a>(title: &'a str, theme: &Theme) -> Block<'a> {
         )))
 }
 
+/// Внутренняя область зоны (без Rounded-рамки со всех четырёх сторон).
+pub fn zone_inner(area: Rect) -> Rect {
+    Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    )
+}
+
+/// Подсказка в пустом поле ввода (R7).
+pub const INPUT_PLACEHOLDER: &str = "type a prompt, Enter to send, Esc to quit";
+
+/// Стиль строки лога по её префиксу: ответ `◯`, запрос `▸`, ошибка `✖`,
+/// ASCII-баннер — акцентом. Цвета — только из theme (R7).
+fn log_line_style(line: &str, theme: &Theme) -> Style {
+    let base = Style::default().bg(theme.bg);
+    if line.starts_with('✖') {
+        base.fg(theme.err).add_modifier(Modifier::BOLD)
+    } else if line.starts_with('▸') {
+        base.fg(theme.emphasis).add_modifier(Modifier::BOLD)
+    } else if line.starts_with('◯') {
+        base.fg(theme.fg)
+    } else if line.contains("____") || line.contains("|  _") || line.contains("| |_") {
+        base.fg(theme.accent).add_modifier(Modifier::BOLD)
+    } else {
+        base.fg(theme.fg)
+    }
+}
+
+/// Перенести строку лога по ширине зоны (R7): длинные строки не обрезаются,
+/// а продолжаются следующими визуальными строками. Перенос посимвольный —
+/// стабильный и не зависящий от приватных API ratatui.
+pub fn wrap_log_line(line: &str, width: u16) -> Vec<String> {
+    let width = width as usize;
+    if width == 0 {
+        return Vec::new();
+    }
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let chars: Vec<char> = line.chars().collect();
+    chars
+        .chunks(width)
+        .map(|chunk| chunk.iter().collect())
+        .collect()
+}
+
+/// Позиция курсора в поле ввода (R7): одна видимая строка, курсор после
+/// набранного текста, но не дальше правого края зоны. `None`, если места нет.
+pub fn input_cursor(zones: &Zones, input: &str) -> Option<(u16, u16)> {
+    let inner = zone_inner(zones.input);
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    let typed = input.chars().count() as u16;
+    let x = inner
+        .x
+        .saturating_add(typed.min(inner.width.saturating_sub(1)));
+    Some((x, inner.y))
+}
+
 /// Отрисовать кадр (R7): три зоны (лог / ввод / статус), Rounded-рамки, цвета
 /// из theme; фон всего кадра и каждой зоны залит `theme.bg` — никакой клетки
 /// «терминально-чёрной» не остаётся, текст читаем на обеих палитрах.
+///
+/// Лог прокручивается к последней строке (новые сообщения всегда видны) и
+/// переносит длинные строки. Каждая зона рендерится ровно один раз в свой
+/// прямоугольник: рамка рисуется по краю зоны, содержимое — внутри неё.
 /// Используется и в реальном цикле, и в тестах через TestBackend.
 pub fn draw(
     frame: &mut Frame,
@@ -328,44 +405,53 @@ pub fn draw(
     let area = frame.area();
     frame
         .buffer_mut()
-        .set_style(area, Style::default().bg(theme.bg));
-    let log_text: Text = if log.is_empty() {
-        Text::raw("")
-    } else {
-        log.iter()
-            .map(|line| {
-                Line::from(Span::styled(
-                    line.as_str(),
-                    Style::default().fg(theme.fg).bg(theme.bg),
-                ))
-            })
-            .collect()
-    };
-    let log_paragraph = Paragraph::new(log_text)
+        .set_style(area, Style::default().fg(theme.fg).bg(theme.bg));
+
+    // Лог: перенос длинных строк + автопрокрутка к концу.
+    let log_inner = zone_inner(zones.log);
+    let mut visual_lines: Vec<Line> = Vec::new();
+    for line in log {
+        let style = log_line_style(line, theme);
+        for segment in wrap_log_line(line, log_inner.width) {
+            visual_lines.push(Line::from(Span::styled(segment, style)));
+        }
+    }
+    let total = visual_lines.len();
+    let log_paragraph = Paragraph::new(Text::from(visual_lines))
         .block(zone_block("log", theme))
         .style(Style::default().fg(theme.fg).bg(theme.bg));
-    // Input — accent text on the theme background: the prompt being typed is
-    // visible right away, not "only after sending" (dark text no longer sits
-    // on a black background).
-    let input_paragraph = Paragraph::new(Text::raw(input))
+    let visible = log_inner.height as usize;
+    let top = total.saturating_sub(visible);
+    frame.render_widget(
+        log_paragraph.scroll((u16::try_from(top).unwrap_or(u16::MAX), 0)),
+        zones.log,
+    );
+
+    // Ввод: набранный текст акцентом; пустое поле — приглушённая подсказка.
+    let (input_text, input_style) = if input.is_empty() {
+        (
+            INPUT_PLACEHOLDER.to_string(),
+            Style::default().fg(theme.muted).bg(theme.bg),
+        )
+    } else {
+        (
+            input.to_string(),
+            Style::default().fg(theme.emphasis).bg(theme.bg),
+        )
+    };
+    let input_paragraph = Paragraph::new(Text::raw(input_text))
         .block(zone_block("input", theme))
-        .style(Style::default().fg(theme.emphasis).bg(theme.bg));
-    // Status — muted text, but the background is filled, the line is always
-    // readable.
+        .style(input_style);
+    frame.render_widget(input_paragraph, zones.input);
+    if let Some((x, y)) = input_cursor(zones, input) {
+        frame.set_cursor_position((x, y));
+    }
+
+    // Статус: приглушённый текст на залитом фоне — строка всегда читаема.
     let status_paragraph = Paragraph::new(Text::raw(status))
         .block(zone_block("status", theme))
         .style(Style::default().fg(theme.muted).bg(theme.bg));
-    let inner = |area: Rect| {
-        Rect::new(
-            area.x + 1,
-            area.y + 1,
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
-        )
-    };
-    frame.render_widget(log_paragraph, inner(zones.log));
-    frame.render_widget(status_paragraph, inner(zones.status));
-    frame.render_widget(input_paragraph, inner(zones.input));
+    frame.render_widget(status_paragraph, zones.status);
 }
 
 /// Собрать `ratatui::Terminal` поверх `stdout` (R7). Raw mode не включает —
@@ -390,7 +476,12 @@ impl Terminal {
     /// Восстановление гарантируется `restore` / `Drop` / обработкой Ctrl-C.
     pub fn init() -> io::Result<Self> {
         enable_raw_mode()?;
-        execute!(stdout(), cterm::EnterAlternateScreen)?;
+        if let Err(e) = execute!(stdout(), cterm::EnterAlternateScreen) {
+            // Raw mode уже включён, но объект ещё не создан — снимаем его
+            // вручную, иначе терминал останется в raw после ошибки (R7).
+            let _ = disable_raw_mode();
+            return Err(e);
+        }
         Ok(Self {
             raw: true,
             restored: Arc::new(AtomicBool::new(false)),
@@ -547,7 +638,7 @@ pub fn run(
             break;
         }
         let size = terminal_guard.size();
-        if size.width < 3 || size.height < 3 {
+        if size.width < MIN_TERMINAL_WIDTH || size.height < MIN_TERMINAL_HEIGHT {
             break;
         }
         let zones = layout(size);
@@ -599,26 +690,30 @@ mod tests {
         assert_eq!(zones.log.width, 40);
         assert_eq!(zones.status.width, 40);
         assert_eq!(zones.input.width, 40);
-        assert_eq!(zones.log.height, 8);
-        assert_eq!(zones.status.height, 1);
-        assert_eq!(zones.input.height, 1);
+        // Каждая нижняя зона — рамка (3 строки): верх, содержимое, низ.
+        assert_eq!(zones.status.height, ZONE_BORDERED_HEIGHT);
+        assert_eq!(zones.input.height, ZONE_BORDERED_HEIGHT);
+        assert_eq!(zones.log.height, 4);
         assert_eq!(
             zones.log.height + zones.status.height + zones.input.height,
             area().height
         );
         assert_eq!(zones.log.y, 0);
-        assert_eq!(zones.status.y, 8);
-        assert_eq!(zones.input.y, 9);
+        assert_eq!(zones.status.y, 4);
+        assert_eq!(zones.input.y, 7);
+        // У каждой нижней зоны есть внутренняя строка под текст.
+        assert_eq!(zone_inner(zones.status).height, 1);
+        assert_eq!(zone_inner(zones.input).height, 1);
     }
 
     #[test]
     fn r7_split_returns_log_input_status_tuple() {
         let (log, input, status) = split(area());
-        assert_eq!(log.height, 8);
-        assert_eq!(input.height, 1);
-        assert_eq!(status.height, 1);
-        assert_eq!(input.y, 9);
-        assert_eq!(status.y, 8);
+        assert_eq!(log.height, 4);
+        assert_eq!(input.height, ZONE_BORDERED_HEIGHT);
+        assert_eq!(status.height, ZONE_BORDERED_HEIGHT);
+        assert_eq!(input.y, 7);
+        assert_eq!(status.y, 4);
     }
 
     #[test]
@@ -692,6 +787,47 @@ mod tests {
         assert!(has("╭"), "в буфере должны быть символы скруглённой рамки");
         assert!(has("│"));
         assert!(has("─"));
+        // Регрессия: содержимое статуса и ввода реально видно (раньше зоны
+        // высотой в одну строку рисовались в нулевую площадь и исчезали).
+        let screen: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("готово"), "строка статуса не отрисована");
+        assert!(screen.contains("ввод"), "строка ввода не отрисована");
+        assert!(screen.contains("первая строка лога"), "лог не отрисован");
+    }
+
+    #[test]
+    fn r7_draw_autoscrolls_log_to_the_newest_lines() {
+        let backend = ratatui::backend::TestBackend::new(40, 12);
+        let mut rat_terminal = RatTerminal::new(backend).unwrap();
+        let zones = layout(Rect::new(0, 0, 40, 12));
+        let theme = theme();
+        // Больше строк, чем помещается во внутреннюю область лога (12-6-2=4).
+        let log: Vec<String> = (0..20).map(|i| format!("line-{i:02}")).collect();
+        let _ = rat_terminal.draw(|frame| draw(frame, &zones, &theme, &log, "", "ok"));
+        let buffer = rat_terminal.backend().buffer();
+        let screen: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(
+            screen.contains("line-19"),
+            "последняя строка должна быть видна"
+        );
+        assert!(
+            !screen.contains("line-00"),
+            "старые строки должны прокрутиться"
+        );
+    }
+
+    #[test]
+    fn r7_input_cursor_tracks_typed_text_and_stays_inside_zone() {
+        let zones = layout(Rect::new(0, 0, 40, 10));
+        let (x, y) = input_cursor(&zones, "abc").unwrap();
+        assert_eq!(y, zones.input.y + 1);
+        assert_eq!(x, zones.input.x + 1 + 3);
+        // Длинный ввод не выводит курсор за правый край внутренней области.
+        let long = "x".repeat(500);
+        let (x, _) = input_cursor(&zones, &long).unwrap();
+        assert_eq!(x, zones.input.x + 40 - 2);
+        // Нет места — нет курсора, без паники.
+        assert!(input_cursor(&layout(Rect::new(0, 0, 2, 2)), "").is_none());
     }
 
     #[test]

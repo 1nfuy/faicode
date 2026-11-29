@@ -128,13 +128,44 @@ impl Agent {
     /// Прогнать цикл: промпт -> (шаг модели -> исполнение тулов -> результат
     /// -> продолжение) до финального текста, отмены или лимита шагов.
     pub async fn run(&self, prompt: &str, token: &CancellationToken) -> Result<String, AgentError> {
+        let mut messages = Vec::new();
+        self.run_conversation(&mut messages, prompt, token).await
+    }
+
+    /// Прогнать цикл поверх существующей истории диалога (R2): история
+    /// дополняется сообщением пользователя, вызовами/результатами тулов и
+    /// финальным ответом ассистента. Используется TUI для многоходового
+    /// диалога; [`Agent::run`] — обёртка с пустой историей.
+    ///
+    /// При ошибке история может содержать частичный прогресс: вызывающий
+    /// решает, сохранять ли её (TUI сохраняет только успешные прогоны).
+    pub async fn run_conversation(
+        &self,
+        messages: &mut Vec<Message>,
+        prompt: &str,
+        token: &CancellationToken,
+    ) -> Result<String, AgentError> {
         if token.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
-        let mut messages = vec![Message {
+        messages.push(Message {
             role: "user".to_string(),
             content: prompt.to_string(),
-        }];
+        });
+        let text = self.run_loop(messages, token).await?;
+        messages.push(Message {
+            role: "assistant".to_string(),
+            content: text.clone(),
+        });
+        Ok(text)
+    }
+
+    /// Тело цикла (R2): шаг модели, исполнение тулов, продолжение.
+    async fn run_loop(
+        &self,
+        messages: &mut Vec<Message>,
+        token: &CancellationToken,
+    ) -> Result<String, AgentError> {
         let mut step: usize = 0;
         loop {
             if token.is_cancelled() {
@@ -145,9 +176,14 @@ impl Agent {
                 // R5: чистый выход по лимиту шагов, не зависание.
                 return Err(AgentError::MaxSteps(self.max_steps));
             }
-            let response = match self.model.step(&messages, token).await {
-                Ok(r) => r,
-                Err(e) => return Err(AgentError::Model(e.to_string())),
+            // Отмена рвёт шаг модели даже если реализация `Model` сама токен
+            // не проверяет: select возвращает управление сразу.
+            let response = tokio::select! {
+                _ = token.cancelled() => return Err(AgentError::Cancelled),
+                result = self.model.step(messages, token) => match result {
+                    Ok(r) => r,
+                    Err(e) => return Err(AgentError::Model(e.to_string())),
+                },
             };
             match response {
                 StepResponse::Text(text) => return Ok(text),
@@ -216,8 +252,12 @@ impl Agent {
                     is_error: true,
                 };
             }
-            match tool.call(&call.arguments, token).await {
-                Ok(content) => {
+            let outcome = tokio::select! {
+                _ = token.cancelled() => None,
+                result = tool.call(&call.arguments, token) => Some(result),
+            };
+            match outcome {
+                Some(Ok(content)) => {
                     if arg_error.is_none() {
                         // R3: валидные аргументы и успех тула — результат как есть.
                         return ToolResult {
@@ -229,7 +269,16 @@ impl Agent {
                     }
                     // R3: тул не заметил битый JSON — результат всё равно ошибка.
                 }
-                Err(e) => last_error = e.to_string(),
+                Some(Err(e)) => last_error = e.to_string(),
+                None => {
+                    // Отмена во время вызова тула — чистый результат-отмена.
+                    return ToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "cancelled".to_string(),
+                        is_error: true,
+                    };
+                }
             }
             attempts = attempts.saturating_add(1);
             if attempts >= MAX_ARGUMENT_RETRIES {
@@ -618,6 +667,70 @@ mod tests {
         assert!(parsed.is_error);
         assert!(parsed.content.contains("arguments: invalid json"));
         assert!(parsed.content.contains("tool error after 3 attempts"));
+    }
+
+    #[tokio::test]
+    async fn agent_cancellation_interrupts_model_step_that_ignores_token() {
+        // Модель, которая не проверяет токен и висит: select в цикле обязан
+        // вернуть Cancelled сразу после отмены, а не ждать шаг вечно.
+        struct HangingModel;
+
+        #[async_trait]
+        impl Model for HangingModel {
+            async fn step(
+                &self,
+                _messages: &[Message],
+                _token: &CancellationToken,
+            ) -> anyhow::Result<StepResponse> {
+                std::future::pending::<anyhow::Result<StepResponse>>().await
+            }
+        }
+
+        let agent = Agent::new(Arc::new(HangingModel), vec![]);
+        let token = CancellationToken::new();
+        let task_token = token.clone();
+        let handle = tokio::spawn(async move { agent.run("hang", &task_token).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        token.cancel();
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("R2/R7: отмена не прервала висящий шаг модели");
+        let result = joined.expect("agent task panicked");
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn run_conversation_keeps_history_and_appends_turns() {
+        let model = FakeModel::new(vec![
+            StepResponse::Text("second answer".to_string()),
+            StepResponse::Text("first answer".to_string()),
+        ]);
+        let agent = Agent::new(model.clone(), vec![]);
+        let token = CancellationToken::new();
+        let mut history = Vec::new();
+
+        let first = agent
+            .run_conversation(&mut history, "first question", &token)
+            .await
+            .unwrap();
+        assert_eq!(first, "first answer");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].role, "user");
+        assert_eq!(history[0].content, "first question");
+        assert_eq!(history[1].role, "assistant");
+        assert_eq!(history[1].content, "first answer");
+
+        let second = agent
+            .run_conversation(&mut history, "second question", &token)
+            .await
+            .unwrap();
+        assert_eq!(second, "second answer");
+        assert_eq!(history.len(), 4);
+        // Второй шаг модели видел всю предыдущую историю (R2).
+        let seen = model.history();
+        assert!(seen.iter().any(|m| m.content == "first question"));
+        assert!(seen.iter().any(|m| m.content == "first answer"));
+        assert!(seen.iter().any(|m| m.content == "second question"));
     }
 
     #[tokio::test]

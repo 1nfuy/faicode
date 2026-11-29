@@ -78,11 +78,17 @@ impl Config {
     /// каталог процесса.
     pub async fn load(overrides: &CliOverrides) -> Result<Self, String> {
         let mut cfg = Config::default();
-        let file = overrides
-            .config_file
-            .clone()
-            .or_else(default_config_path)
-            .filter(|p| p.exists());
+        let candidate = match overrides.config_file.clone() {
+            Some(path) => Some(path),
+            None => match std::env::var_os("FAI_CONFIG").map(PathBuf::from) {
+                Some(path) => Some(path),
+                None => default_config_path_async().await,
+            },
+        };
+        let file = match candidate {
+            Some(path) if tokio::fs::metadata(&path).await.is_ok() => Some(path),
+            _ => None,
+        };
         if let Some(path) = file {
             let text = tokio::fs::read_to_string(&path)
                 .await
@@ -131,12 +137,13 @@ impl Config {
             "api_endpoint" => self.api_endpoint = value.to_string(),
             "model" => self.model = value.to_string(),
             "temperature" => {
-                if let Some(t) = parse_f64(value) {
+                if let Some(t) = parse_temperature(value) {
                     self.temperature = t;
                 }
             }
             "timeout_secs" => {
-                if let Some(t) = parse_u64(value) {
+                // 0 дал бы мгновенный таймаут каждого запроса — игнорируем.
+                if let Some(t) = parse_u64(value).filter(|v| *v > 0) {
                     self.timeout_secs = t;
                 }
             }
@@ -163,7 +170,7 @@ impl Config {
         self.set_env("FAI_API_ENDPOINT", "api_endpoint");
         self.set_env("FAI_MODEL", "model");
         if let Ok(v) = std::env::var("FAI_TEMPERATURE") {
-            if let Some(t) = parse_f64(&v) {
+            if let Some(t) = parse_temperature(&v) {
                 self.temperature = t;
             }
         }
@@ -191,10 +198,10 @@ impl Config {
         if let Some(v) = &o.model {
             self.model = v.clone();
         }
-        if let Some(v) = o.temperature {
+        if let Some(v) = o.temperature.filter(|v| is_valid_temperature(*v)) {
             self.temperature = v;
         }
-        if let Some(v) = o.timeout_secs {
+        if let Some(v) = o.timeout_secs.filter(|v| *v > 0) {
             self.timeout_secs = v;
         }
         if let Some(v) = o.leeway_secs {
@@ -224,17 +231,18 @@ impl Config {
 }
 
 /// Путь к конфиг-файлу по умолчанию (best-effort): `./fai.conf` или
-/// `$HOME/.fai/config`. Отсутствие файла — не ошибка.
-fn default_config_path() -> Option<PathBuf> {
+/// `$HOME/.fai/config`. Отсутствие файла — не ошибка. Проверка существования —
+/// async (`tokio::fs`), чтобы не блокировать runtime.
+async fn default_config_path_async() -> Option<PathBuf> {
     let cwd = PathBuf::from("./fai.conf");
-    if cwd.exists() {
+    if tokio::fs::metadata(&cwd).await.is_ok() {
         return Some(cwd);
     }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
     let home_conf = home.join(".fai").join("config");
-    if home_conf.exists() {
+    if tokio::fs::metadata(&home_conf).await.is_ok() {
         return Some(home_conf);
     }
     None
@@ -253,16 +261,26 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
 /// Снять обрамляющие кавычки (одинарные или двойные), если есть.
 fn strip_quotes(s: &str) -> &str {
     let s = s.trim();
-    if s.len() >= 2 {
-        if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-            return &s[1..s.len() - 1];
-        }
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        return &s[1..s.len() - 1];
     }
     s
 }
 
 fn parse_f64(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok()
+}
+
+/// temperature: только конечное число в диапазоне API (0..=2). NaN/∞ иначе
+/// ломают JSON тела запроса.
+fn is_valid_temperature(v: f64) -> bool {
+    v.is_finite() && (0.0..=2.0).contains(&v)
+}
+
+fn parse_temperature(s: &str) -> Option<f64> {
+    parse_f64(s).filter(|v| is_valid_temperature(*v))
 }
 
 fn parse_u64(s: &str) -> Option<u64> {
@@ -307,16 +325,27 @@ mod tests {
 
     #[tokio::test]
     async fn config_cli_overrides_beats_env_and_file() {
-        let mut cfg = Config::default();
-        cfg.client_id = "file-cid".to_string();
-        let mut overrides = CliOverrides::default();
-        overrides.client_id = Some("cli-cid".to_string());
-        overrides.temperature = Some(1.0);
-        overrides.theme = Some("dark".to_string());
+        let mut cfg = Config {
+            client_id: "file-cid".to_string(),
+            ..Default::default()
+        };
+        let overrides = CliOverrides {
+            client_id: Some("cli-cid".to_string()),
+            temperature: Some(1.0),
+            theme: Some("dark".to_string()),
+            ..Default::default()
+        };
         cfg.merge_cli(&overrides);
         assert_eq!(cfg.client_id, "cli-cid");
         assert_eq!(cfg.temperature, 1.0);
         assert!(cfg.is_dark_theme());
+    }
+
+    #[test]
+    fn config_rejects_nan_temperature_and_zero_timeout() {
+        let cfg = Config::from_file_text("temperature = NaN\ntimeout_secs = 0\n");
+        assert_eq!(cfg.temperature, 0.7);
+        assert_eq!(cfg.timeout_secs, 120);
     }
 
     #[test]

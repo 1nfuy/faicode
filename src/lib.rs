@@ -17,21 +17,22 @@ pub mod tui;
 /// and headless code.
 pub use tui::{
     check_cancel, check_cancellation, ctrl_c_cancels, dark_theme, draw, handle_ctrl_c,
-    handle_event, is_ctrl_c, layout, on_ctrl_c, parse_color, restore_on_ctrl_c, restore_terminal,
-    rounded, rounded_glyphs, run, split, split_log_status_input, terminal, theme, three_zones,
-    zone_block, zone_rect, zones, zones_array, BorderSet, Color, Constraint, Direction, Event,
-    Frame, KeyCode, KeyEventKind, KeyModifiers, Layout, Line, Margin, Modifier, Paragraph, Rect,
-    Span, Style, Terminal as TuiTerminal, Text, Theme, Zone, Zones, BORDER_KIND, ROUNDED,
-    ROUNDED_BORDERS, ROUNDED_GLYPHS,
+    handle_event, input_cursor, is_ctrl_c, layout, on_ctrl_c, parse_color, restore_on_ctrl_c,
+    restore_terminal, rounded, rounded_glyphs, run, split, split_log_status_input, terminal, theme,
+    three_zones, wrap_log_line, zone_block, zone_inner, zone_rect, zones, zones_array, BorderSet,
+    Color, Constraint, Direction, Event, Frame, KeyCode, KeyEventKind, KeyModifiers, Layout, Line,
+    Margin, Modifier, Paragraph, Rect, Span, Style, Terminal as TuiTerminal, Text, Theme, Wrap,
+    Zone, Zones, BORDER_KIND, INPUT_PLACEHOLDER, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, ROUNDED,
+    ROUNDED_BORDERS, ROUNDED_GLYPHS, ZONE_BORDERED_HEIGHT,
 };
 
 /// Core tools types (R4/R6) at the crate root — a convenient entry point for
 /// tests and headless code (R8).
 pub use tools::{
-    check_path, is_within, resolve_path, resolve_within, sandbox_path, tools, toolset, BashTool,
-    FilesystemTools, FsTools, ListTool, ReadTool, ToolError, Tools, Toolset, WorkspaceTools,
-    WriteTool, AVAILABLE_TOOLS, REFUSED_OUTSIDE, REFUSED_SYMLINK, SANDBOX_REFUSED, TOOLS,
-    TOOL_NAMES,
+    check_path, is_within, resolve_path, resolve_within, resolve_within_async, sandbox_path, tools,
+    toolset, BashTool, FilesystemTools, FsTools, ListTool, ReadTool, ToolError, Tools, Toolset,
+    WorkspaceTools, WriteTool, AVAILABLE_TOOLS, MAX_TOOL_OUTPUT_BYTES, REFUSED_OUTSIDE,
+    REFUSED_SYMLINK, SANDBOX_REFUSED, TOOLS, TOOL_NAMES,
 };
 
 /// Agent loop and its public types (R2/R3/R5) — a convenient entry point for
@@ -51,6 +52,7 @@ pub use headless::{format_headless_error, run_headless, HeadlessOutput};
 /// settings (env/file/CLI, see `config`).
 pub use app::run_app;
 pub use config::Config;
+pub use session::{Session, MAX_HISTORY_MESSAGES};
 
 /// GigaChat provider (R1) and its types — a convenient entry point for
 /// headless code.

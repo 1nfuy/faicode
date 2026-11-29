@@ -3,12 +3,18 @@
 //! - `ensure_token`: OAuth-обмен `client_id:client_secret` (Basic) на
 //!   `access_token` GigaChat; кэш в памяти, досрочное обновление за `leeway`
 //!   до истечения `expires_at`.
-//! - `stream_text`: POST на chat/completions с `stream: true`, чтение SSE
-//!   построчно через `response.chunk()` (async IO, без блокирующего IO),
+//! - `stream_text`: POST на chat/completions с `stream: true` и
+//!   `Authorization: Bearer`, чтение SSE по мере прихода через
+//!   `Response::chunk()` (настоящий стрим, не «дождаться всего тела»),
 //!   выдача текстовых кусков `choices[0].delta.content` pull-стримом.
+//! - `Model::step` для агента (R2/R6): шлёт всю историю диалога и описания
+//!   инструментов (`functions`), собирает потоковые `function_call`-дельты и
+//!   возвращает либо финальный текст, либо вызов тула — агентский цикл
+//!   «модель -> тул -> результат -> продолжение» работает с реальным API.
 //!
 //! Отмена через CancellationToken: отменённый стрим закрывает канал чистым
-//! `None`/`Err(Cancelled)`, зависания нет. Никаких unwrap/expect вне тестов.
+//! `Err(Cancelled)`, зависания нет (чтение тела — в `select!` с токеном).
+//! Никаких unwrap/expect вне тестов, никакого блокирующего IO в async.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,18 +22,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Message, Model, StepResponse};
+use crate::agent::{Message, Model, StepResponse, ToolCall, ToolResult};
 
 /// Ошибки провайдера (R1).
 #[derive(Error, Debug)]
 pub enum ProviderError {
     #[error("oauth: {0}")]
     OAuth(String),
+    #[error("api: {0}")]
+    Api(String),
     #[error("http: {0}")]
     Http(#[from] reqwest::Error),
     #[error("json: {0}")]
@@ -40,7 +48,8 @@ pub enum ProviderError {
 
 pub type Result<T> = std::result::Result<T, ProviderError>;
 
-/// Ответ OAuth-эндпоинта GigaChat.
+/// Ответ OAuth-эндпоинта GigaChat. `expires_at` приходит в миллисекундах
+/// Unix-времени; нормализуем в секунды при кэшировании.
 #[derive(Deserialize)]
 struct OAuthResponse {
     access_token: String,
@@ -48,27 +57,58 @@ struct OAuthResponse {
 }
 
 /// Строка SSE-потока chat/completions.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct SseEvent {
+    #[serde(default)]
     choices: Vec<SseChoice>,
-    error: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct SseChoice {
+    #[serde(default)]
     delta: Option<SseDelta>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct SseDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    function_call: Option<SseFunctionCall>,
 }
 
-/// Кэш токена: (токен, unix-секунды истечения). Arc, чтобы клонировать в таск.
+#[derive(Deserialize, Default)]
+struct SseFunctionCall {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+/// Событие внутреннего SSE-канала: текст и/или дельта вызова функции.
+#[derive(Debug, Clone)]
+enum StreamEvent {
+    Delta {
+        content: Option<String>,
+        function_call: Option<FunctionCallDelta>,
+    },
+}
+
+/// Дельта `function_call` GigaChat: имя приходит целиком, аргументы — по
+/// кускам JSON, которые нужно склеить.
+#[derive(Debug, Clone, Default)]
+struct FunctionCallDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+/// Кэш токена: (токен, unix-секунды истечения).
 type TokenCache = Arc<Mutex<Option<(String, u64)>>>;
 
 /// Провайдер GigaChat (R1).
+#[derive(Clone)]
 pub struct GigaChatProvider {
     basic_auth: String,
     auth_endpoint: String,
@@ -84,6 +124,9 @@ impl GigaChatProvider {
     /// Таймаут одного сетевого запроса провайдера (R1/R8): рвёт висящее
     /// соединение чистым `Err` за 120с — «не зависание» из R5/R8, не паника.
     const REQ_TIMEOUT_SECS: u64 = 120;
+
+    /// OAuth-scope GigaChat (физлица/ИП).
+    const SCOPE: &'static str = "GIGACHAT_API_PERS";
 
     /// Собрать провайдера из `client_id` и `client_secret` (модель по умолчанию
     /// `GigaChat-Pro`, temperature 0.7, таймаут запроса 120с).
@@ -131,7 +174,7 @@ impl GigaChatProvider {
 
     fn make_client(timeout_secs: u64) -> Client {
         Client::builder()
-            .timeout(Duration::from_secs(timeout_secs))
+            .timeout(Duration::from_secs(timeout_secs.max(1)))
             .build()
             .unwrap_or_else(|_| Client::new())
     }
@@ -157,7 +200,8 @@ impl GigaChatProvider {
     /// Валидный токен: кэш, если жив, иначе OAuth-обмен.
     ///
     /// Сеть только через async reqwest; блокирующего IO нет. Отмена через
-    /// `token` даёт `Err(Cancelled)` до и во время запроса.
+    /// `token` даёт `Err(Cancelled)` до и во время запроса (чтение тела тоже
+    /// под `select!`, зависания нет).
     pub async fn ensure_token(&self, token: &CancellationToken) -> Result<String> {
         if token.is_cancelled() {
             return Err(ProviderError::Cancelled);
@@ -165,48 +209,45 @@ impl GigaChatProvider {
         if let Some(hit) = self.cached_token() {
             return Ok(hit);
         }
-        let basic_auth = self.basic_auth.clone();
-        let auth_endpoint = self.auth_endpoint.clone();
-        let client = self.client.clone();
-        let cache = self.cache.clone();
-        let token = token.clone();
-
-        let new_token = tokio::task::spawn(async move {
-            if token.is_cancelled() {
-                return Err(ProviderError::Cancelled);
-            }
-            let rquid = hex_id();
-            let resp = client
-                .post(&auth_endpoint)
-                .header(AUTHORIZATION, format!("Basic {basic_auth}"))
-                .header("RqUID", rquid)
-                .header(ACCEPT, "application/json")
-                .form(&[("scope", "GIGACHAT_API_PERS")])
-                .send()
-                .await
-                .map_err(ProviderError::from)?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ProviderError::OAuth(format!(
-                    "oauth endpoint returned {status}: {body}"
-                )));
-            }
-            let parsed: OAuthResponse = resp.json().await.map_err(ProviderError::from)?;
-            if parsed.access_token.is_empty() {
-                return Err(ProviderError::OAuth("empty access_token".to_string()));
-            }
-            let exp = parsed
-                .expires_at
-                .unwrap_or_else(|| unix_secs().unwrap_or(0).saturating_add(1800));
-            let _ = cache
-                .lock()
-                .map(|mut c| *c = Some((parsed.access_token.clone(), exp)));
-            Ok(parsed.access_token)
-        })
-        .await
-        .map_err(|j| ProviderError::OAuth(format!("join error: {j}")))??;
-        Ok(new_token)
+        let request = self
+            .client
+            .post(&self.auth_endpoint)
+            .header(AUTHORIZATION, format!("Basic {}", self.basic_auth))
+            .header(RQUID, uuid_like())
+            .header(ACCEPT, "application/json")
+            .form(&[("scope", Self::SCOPE)])
+            .send();
+        let resp = tokio::select! {
+            _ = token.cancelled() => return Err(ProviderError::Cancelled),
+            result = request => result?,
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let body = tokio::select! {
+                _ = token.cancelled() => return Err(ProviderError::Cancelled),
+                text = resp.text() => text.unwrap_or_default(),
+            };
+            return Err(ProviderError::OAuth(format!(
+                "oauth endpoint returned {status}: {body}"
+            )));
+        }
+        let parsed: OAuthResponse = tokio::select! {
+            _ = token.cancelled() => return Err(ProviderError::Cancelled),
+            result = resp.json() => result?,
+        };
+        if parsed.access_token.is_empty() {
+            return Err(ProviderError::OAuth("empty access_token".to_string()));
+        }
+        let now = unix_secs();
+        let exp = parsed
+            .expires_at
+            .map(|raw| normalize_expires_at(raw, now))
+            .unwrap_or_else(|| now.saturating_add(1800));
+        let _ = self
+            .cache
+            .lock()
+            .map(|mut c| *c = Some((parsed.access_token.clone(), exp)));
+        Ok(parsed.access_token)
     }
 
     /// SSE-стрим текста по кускам (R1).
@@ -215,156 +256,240 @@ impl GigaChatProvider {
     /// Option<Result<String>>` отдаёт каждый непустой `delta.content`
     /// отдельным куском. `[DONE]`, конец ответа и дроп потребителя закрывают
     /// канал чистым `None`; отмена `token` даёт `Err(Cancelled)` последним
-    /// элементом — чистый выход, не зависание. Сеть — только async reqwest.
+    /// элементом — чистый выход, не зависание. Сеть — только async reqwest;
+    /// `Authorization: Bearer` берётся из OAuth (`ensure_token`).
     pub fn stream_text(&self, prompt: &str, token: &CancellationToken) -> Result<SseStream> {
-        if token.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        let body = json!({
+        let messages = vec![Message {
+            role: "user".to_string(),
+            content: prompt.to_string(),
+        }];
+        let body = self.request_body(&messages, false);
+        let rx = self.start_stream(body, token)?;
+        Ok(SseStream { rx })
+    }
+
+    /// Тело запроса chat/completions: история диалога, stream и (опционально)
+    /// описания инструментов R6 для function calling.
+    fn request_body(&self, messages: &[Message], with_functions: bool) -> Value {
+        let mut body = json!({
             "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": request_messages(messages),
             "stream": true,
             "temperature": self.temperature,
         });
+        if with_functions {
+            body["functions"] = function_specs();
+        }
+        body
+    }
+
+    /// Запустить фоновый SSE-продюсер: OAuth-токен -> HTTP-стрим -> канал.
+    /// Ошибки (OAuth, HTTP, битый SSE, отмена) приходят одним элементом
+    /// канала, после чего канал закрывается — потребитель не зависает.
+    fn start_stream(
+        &self,
+        body: Value,
+        token: &CancellationToken,
+    ) -> Result<mpsc::UnboundedReceiver<Result<StreamEvent>>> {
+        if token.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
         let (tx, rx) = mpsc::unbounded_channel();
-        let client = self.client.clone();
-        let api_endpoint = self.api_endpoint.clone();
+        let provider = self.clone();
         let token = token.clone();
 
         tokio::spawn(async move {
-            // Единственный владелец tx в таске: выход из функции (успех,
-            // отмена, ошибка, дроп потребителя) дропает tx и закрывает канал
-            // — потребитель получает None, зависания нет.
-            let result = Self::sse_producer(client, api_endpoint, body, tx.clone(), token).await;
+            let result = async {
+                let bearer = provider.ensure_token(&token).await?;
+                Self::run_stream(
+                    provider.client.clone(),
+                    provider.api_endpoint.clone(),
+                    bearer,
+                    body,
+                    tx.clone(),
+                    token.clone(),
+                )
+                .await
+            }
+            .await;
             match result {
                 Ok(()) => {}
                 Err(ProviderError::Cancelled) => {
                     let _ = tx.send(Err(ProviderError::Cancelled));
                 }
                 Err(e) => {
-                    // Сеть/форма/непарсный SSE — одна запись с причиной,
-                    // затем дроп tx закрывает канал.
+                    // Одна запись с причиной, затем дроп tx закрывает канал.
                     let _ = tx.send(Err(e));
                 }
             }
         });
 
-        Ok(SseStream { rx })
+        Ok(rx)
     }
 
     /// Тело SSE-читателя: живёт в своём таске, пишет куски в канал.
     ///
-    /// Тело ответа читается одним async-вызовом reqwest (не блокирующий IO),
-    /// затем SSE разбирается построчно и каждый непустой `delta.content`
-    /// уходит отдельным куском в канал — потребитель получает их по одному
-    /// через `SseStream::next`. Отмена проверяется до запроса и перед разбором.
-    async fn sse_producer(
+    /// Читает ответ по мере прихода (`Response::chunk`) в `select!` с токеном,
+    /// собирает строки из байтового буфера (UTF-8 может разрезаться между
+    /// чанками — режем по ASCII-переводу строки и декодируем целую строку) и
+    /// отправляет каждую дельту в канал.
+    async fn run_stream(
         client: reqwest::Client,
         api_endpoint: String,
-        body: serde_json::Value,
-        tx: mpsc::UnboundedSender<Result<String>>,
+        bearer: String,
+        body: Value,
+        tx: mpsc::UnboundedSender<Result<StreamEvent>>,
         token: CancellationToken,
     ) -> Result<()> {
         if token.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let resp = client
+        let request = client
             .post(&api_endpoint)
+            .header(AUTHORIZATION, format!("Bearer {bearer}"))
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream")
             .json(&body)
-            .send()
-            .await?;
+            .send();
+        let mut resp = tokio::select! {
+            _ = token.cancelled() => return Err(ProviderError::Cancelled),
+            result = request => result?,
+        };
         let status = resp.status();
         if !status.is_success() {
-            // text() — async reqwest, не блокирующий IO.
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::OAuth(format!(
+            let text = tokio::select! {
+                _ = token.cancelled() => return Err(ProviderError::Cancelled),
+                text = resp.text() => text.unwrap_or_default(),
+            };
+            return Err(ProviderError::Api(format!(
                 "api returned {}: {text}",
                 status.as_u16()
             )));
         }
-        if token.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        let body_bytes = resp.bytes().await?;
-        let text = String::from_utf8_lossy(&body_bytes);
-        let mut buf = text.into_owned();
-        while let Some(idx) = buf.find('\n') {
+
+        let mut buffer: Vec<u8> = Vec::new();
+        loop {
             if tx.is_closed() {
                 // Потребитель дропнут — чистый выход, не зависание.
                 return Ok(());
             }
-            let line = buf[..idx].trim_end_matches('\r').to_string();
-            buf.drain(..=idx);
-            if line.is_empty() {
-                continue;
-            }
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
+            let chunk = tokio::select! {
+                _ = token.cancelled() => return Err(ProviderError::Cancelled),
+                result = resp.chunk() => result?,
             };
-            let data = data.trim();
-            if data == "[DONE]" {
+            let Some(chunk) = chunk else {
+                break;
+            };
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=pos).collect();
+                let raw = &line[..line.len().saturating_sub(1)];
+                let raw = String::from_utf8_lossy(raw);
+                let raw = raw.trim_end_matches('\r');
+                match Self::handle_sse_line(raw, &tx)? {
+                    SseLine::Continue => {}
+                    SseLine::Done => return Ok(()),
+                }
+            }
+        }
+        // Последняя строка без завершающего перевода строки (обрыв/EOF).
+        if !buffer.is_empty() {
+            let raw = String::from_utf8_lossy(&buffer);
+            if let SseLine::Done = Self::handle_sse_line(raw.trim_end_matches('\r'), &tx)? {
                 return Ok(());
-            }
-            let event: SseEvent = match serde_json::from_str(data) {
-                Ok(e) => e,
-                Err(e) => {
-                    return Err(ProviderError::Sse(format!(
-                        "unparseable sse data: {e}: {data}"
-                    )));
-                }
-            };
-            if let Some(err) = event.error {
-                return Err(ProviderError::Sse(format!("sse error object: {err}")));
-            }
-            if let Some(content) = event
-                .choices
-                .into_iter()
-                .next()
-                .and_then(|c| c.delta)
-                .and_then(|d| d.content)
-            {
-                if !content.is_empty() && tx.send(Ok(content)).is_err() {
-                    // Потребитель дропнут — канал закрыт, выходим чисто.
-                    return Ok(());
-                }
             }
         }
         Ok(())
     }
 
+    /// Разобрать одну строку SSE и отправить дельту в канал.
+    fn handle_sse_line(
+        line: &str,
+        tx: &mpsc::UnboundedSender<Result<StreamEvent>>,
+    ) -> Result<SseLine> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Ok(SseLine::Continue);
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            return Ok(SseLine::Continue);
+        };
+        let data = data.trim();
+        if data.is_empty() {
+            return Ok(SseLine::Continue);
+        }
+        if data == "[DONE]" {
+            return Ok(SseLine::Done);
+        }
+        if let Some(event) = parse_sse_data(data)? {
+            if tx.send(Ok(event)).is_err() {
+                // Потребитель дропнут — закрываем стрим чисто.
+                return Ok(SseLine::Done);
+            }
+        }
+        Ok(SseLine::Continue)
+    }
+
     fn cached_token(&self) -> Option<String> {
         let guard = self.cache.lock().ok()?;
         let (t, exp) = guard.as_ref()?;
-        if unix_secs().ok()?.saturating_add(self.leeway_secs) < *exp {
+        if unix_secs().saturating_add(self.leeway_secs) < *exp {
             Some(t.clone())
         } else {
             None
         }
     }
+
+    /// Тестовый сид кэша токена: позволяет гонять `Model::step` против
+    /// локального mock-сервера без OAuth-раунда.
+    #[cfg(test)]
+    fn seed_token(&self, value: &str, expires_at: u64) {
+        let _ = self
+            .cache
+            .lock()
+            .map(|mut c| *c = Some((value.to_string(), expires_at)));
+    }
+}
+
+/// Итог разбора SSE-строки.
+enum SseLine {
+    Continue,
+    Done,
 }
 
 /// Pull-стрим SSE-кусков (R1): `next` тянет следующий кусок асинхронно.
 pub struct SseStream {
-    rx: mpsc::UnboundedReceiver<Result<String>>,
+    rx: mpsc::UnboundedReceiver<Result<StreamEvent>>,
 }
 
 impl SseStream {
     /// Следующий кусок текста, `None` при `[DONE]`/закрытом канале/отмене.
+    /// Дельты `function_call` здесь пропускаются (это текстовый стрим R1).
     pub async fn next(&mut self) -> Option<Result<String>> {
-        self.rx.recv().await
+        loop {
+            match self.rx.recv().await? {
+                Ok(StreamEvent::Delta { content, .. }) => {
+                    if let Some(content) = content {
+                        if !content.is_empty() {
+                            return Some(Ok(content));
+                        }
+                    }
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
     }
 }
 
 /// R8-мост: провайдер (R1) подставляется в агентский цикл (R2) как `Model`.
 ///
-/// Один шаг цикла = один SSE-стрим `stream_text`: промпт — последнее
-/// пользовательское сообщение истории (пустая история — пустой промпт),
-/// куски `delta.content` склеиваются в финальный текст
-/// `StepResponse::Text`. Сетевой сбой/непарсный SSE/отмена в полёте —
-/// чистый `Err` (агент превращает его в `AgentError::Model` → headless код 1),
-/// не паника и не зависание: лимит шагов R5 ограничивает цикл сверху.
+/// Один шаг цикла = один SSE-стрим chat/completions со всей историей и
+/// описаниями инструментов. Потоковые `delta.content` склеиваются в
+/// финальный текст (`StepResponse::Text`); потоковые `function_call`
+/// склеиваются в вызов тула (`StepResponse::ToolCalls`) — агент исполнит его
+/// и продолжит цикл (R2/R6). Сетевой сбой/непарсный SSE/отмена в полёте —
+/// чистый `Err` (агент превращает его в `AgentError::Model` → код 1), не
+/// паника и не зависание.
 #[async_trait]
 impl Model for GigaChatProvider {
     async fn step(
@@ -375,54 +500,249 @@ impl Model for GigaChatProvider {
         if token.is_cancelled() {
             return Err(anyhow::anyhow!("cancelled"));
         }
-        let prompt = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .map(|m| m.content.as_str())
-            .unwrap_or("");
-        let mut stream = self
-            .stream_text(prompt, token)
+        let body = self.request_body(messages, true);
+        let mut rx = self
+            .start_stream(body, token)
             .map_err(|e| anyhow::anyhow!("provider: {e}"))?;
         let mut text = String::new();
+        let mut call_name = String::new();
+        let mut call_arguments = String::new();
+        let mut has_call = false;
         loop {
             if token.is_cancelled() {
                 return Err(anyhow::anyhow!("cancelled"));
             }
-            match stream.next().await {
-                Some(Ok(chunk)) => text.push_str(&chunk),
+            let event = tokio::select! {
+                _ = token.cancelled() => return Err(anyhow::anyhow!("cancelled")),
+                event = rx.recv() => event,
+            };
+            match event {
+                None => break,
                 Some(Err(ProviderError::Cancelled)) => {
                     return Err(anyhow::anyhow!("cancelled"));
                 }
                 Some(Err(e)) => return Err(anyhow::anyhow!("provider: {e}")),
-                None => break,
+                Some(Ok(StreamEvent::Delta {
+                    content,
+                    function_call,
+                })) => {
+                    if let Some(content) = content {
+                        text.push_str(&content);
+                    }
+                    if let Some(call) = function_call {
+                        has_call = true;
+                        if let Some(name) = call.name {
+                            if !name.is_empty() {
+                                call_name = name;
+                            }
+                        }
+                        if let Some(arguments) = call.arguments {
+                            call_arguments.push_str(&arguments);
+                        }
+                    }
+                }
             }
         }
-        Ok(StepResponse::Text(text))
+        if has_call && !call_name.is_empty() {
+            let arguments = if call_arguments.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                call_arguments
+            };
+            Ok(StepResponse::ToolCalls(vec![ToolCall {
+                id: uuid_like(),
+                name: call_name,
+                arguments,
+            }]))
+        } else {
+            Ok(StepResponse::Text(text))
+        }
     }
 }
 
-fn unix_secs() -> std::result::Result<u64, ProviderError> {
+/// Разобрать `data:`-полезную нагрузку SSE в событие стрима (R1).
+fn parse_sse_data(data: &str) -> Result<Option<StreamEvent>> {
+    let event: SseEvent = serde_json::from_str(data)
+        .map_err(|e| ProviderError::Sse(format!("unparseable sse data: {e}: {data}")))?;
+    if let Some(err) = event.error {
+        return Err(ProviderError::Sse(format!("sse error object: {err}")));
+    }
+    let Some(delta) = event.choices.into_iter().next().and_then(|c| c.delta) else {
+        return Ok(None);
+    };
+    let SseDelta {
+        content,
+        function_call,
+    } = delta;
+    let content = content.filter(|c| !c.is_empty());
+    let function_call = function_call.and_then(|call| {
+        let delta = FunctionCallDelta {
+            name: call.name.filter(|n| !n.is_empty()),
+            arguments: call.arguments.filter(|a| !a.is_empty()),
+        };
+        if delta.name.is_some() || delta.arguments.is_some() {
+            Some(delta)
+        } else {
+            None
+        }
+    });
+    if content.is_none() && function_call.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(StreamEvent::Delta {
+        content,
+        function_call,
+    }))
+}
+
+/// История диалога в формате GigaChat: обычные сообщения как есть, вызовы
+/// тулов (`assistant` с JSON-массивом `ToolCall` из агента) — как
+/// `function_call`, результаты тулов (`tool` с `ToolResult`) — как `function`.
+fn request_messages(messages: &[Message]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        match message.role.as_str() {
+            "assistant" => {
+                if let Ok(calls) = serde_json::from_str::<Vec<ToolCall>>(&message.content) {
+                    if !calls.is_empty() {
+                        for call in calls {
+                            out.push(json!({
+                                "role": "assistant",
+                                "content": "",
+                                "function_call": {
+                                    "name": call.name,
+                                    "arguments": call.arguments,
+                                },
+                            }));
+                        }
+                        continue;
+                    }
+                }
+                out.push(json!({ "role": "assistant", "content": message.content }));
+            }
+            "tool" => {
+                let (name, content) = match serde_json::from_str::<ToolResult>(&message.content) {
+                    Ok(result) => (result.name, result.content),
+                    Err(_) => ("tool".to_string(), message.content.clone()),
+                };
+                out.push(json!({ "role": "function", "name": name, "content": content }));
+            }
+            role => out.push(json!({ "role": role, "content": message.content })),
+        }
+    }
+    out
+}
+
+/// Описания инструментов R6 для function calling GigaChat.
+fn function_specs() -> Value {
+    json!([
+        {
+            "name": "read",
+            "description": "Read a UTF-8 text file inside the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to the workspace root." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "write",
+            "description": "Write a UTF-8 text file inside the workspace, creating parent directories.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to the workspace root." },
+                    "content": { "type": "string", "description": "File content." }
+                },
+                "required": ["path", "content"]
+            }
+        },
+        {
+            "name": "list",
+            "description": "List a directory inside the workspace as JSON entries.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory relative to the workspace root; empty for the root." }
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "bash",
+            "description": "Run a shell command with the workspace as the working directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to run." }
+                },
+                "required": ["command"]
+            }
+        }
+    ])
+}
+
+/// GigaChat отдаёт `expires_at` в миллисекундах; значения меньше порога
+/// считаем уже секундами (portable и без паники на неверном формате).
+fn normalize_expires_at(raw: u64, now_secs: u64) -> u64 {
+    const MS_THRESHOLD: u64 = 10_000_000_000; // ~2286 год в секундах
+    if raw > MS_THRESHOLD {
+        raw / 1000
+    } else if raw == 0 {
+        now_secs.saturating_add(1800)
+    } else {
+        raw
+    }
+}
+
+fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .map_err(|_| ProviderError::OAuth("system clock before unix epoch".to_string()))
+        .unwrap_or(0)
 }
 
-fn hex_id() -> String {
-    // Простой hex-идентификатор запроса без крейта uuid: 16 байт из времени —
-    // достаточно уникален для RqUID (требование GigaChat, не секрет).
-    let n = SystemTime::now()
+/// UUID-подобный идентификатор запроса (RqUID) и синтетический id вызова
+/// тула: формат 8-4-4-4-12, version 4, variant RFC 4122. Без внешних крейтов;
+/// энтропия — наносекунды + pid + счётчик (не секрет, только уникальность).
+fn uuid_like() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
+        .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    format!("{n:032x}")
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let mut state = nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pid.rotate_left(17);
+    let mut bytes = [0u8; 16];
+    for byte in &mut bytes {
+        // xorshift64
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    bytes[6] = (bytes[6] & 0x0F) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3F) | 0x80; // variant 10xx
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 fn base64_of(s: &str) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < bytes.len() {
         let b0 = bytes[i] as u32;
@@ -450,6 +770,7 @@ fn base64_of(s: &str) -> String {
 const AUTHORIZATION: &str = "authorization";
 const ACCEPT: &str = "accept";
 const CONTENT_TYPE: &str = "content-type";
+const RQUID: &str = "RqUID";
 
 #[cfg(test)]
 mod tests {
@@ -467,9 +788,147 @@ mod tests {
     }
 
     #[test]
+    fn uuid_like_has_rfc4122_shape() {
+        let id = uuid_like();
+        assert_eq!(id.len(), 36);
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
+        assert_eq!(&id[14..15], "4", "version nibble must be 4");
+        assert!(
+            ["8", "9", "a", "b"].contains(&&id[19..20]),
+            "variant nibble must be RFC 4122"
+        );
+        assert_ne!(uuid_like(), uuid_like());
+    }
+
+    #[test]
+    fn expires_at_milliseconds_are_normalized_to_seconds() {
+        let now = 1_700_000_000;
+        assert_eq!(normalize_expires_at(1_700_003_600_000, now), 1_700_003_600);
+        assert_eq!(normalize_expires_at(1_700_003_600, now), 1_700_003_600);
+        assert_eq!(normalize_expires_at(0, now), now + 1800);
+    }
+
+    #[test]
+    fn parse_sse_text_and_function_call_deltas() {
+        let text = parse_sse_data(r#"{"choices":[{"delta":{"content":"hi"}}]}"#)
+            .unwrap()
+            .unwrap();
+        match text {
+            StreamEvent::Delta {
+                content,
+                function_call,
+            } => {
+                assert_eq!(content.as_deref(), Some("hi"));
+                assert!(function_call.is_none());
+            }
+        }
+
+        let call = parse_sse_data(
+            r#"{"choices":[{"delta":{"function_call":{"name":"read","arguments":"{\"path\""}}}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        match call {
+            StreamEvent::Delta {
+                content,
+                function_call,
+            } => {
+                assert!(content.is_none());
+                let call = function_call.unwrap_or_default();
+                assert_eq!(call.name.as_deref(), Some("read"));
+                assert_eq!(call.arguments.as_deref(), Some(r#"{"path""#));
+            }
+        }
+
+        // Пустые/сервисные строки не считаются событиями.
+        assert!(parse_sse_data(r#"{"choices":[{"delta":{}}]}"#)
+            .unwrap()
+            .is_none());
+        assert!(parse_sse_data(r#"{"choices":[]}"#).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_sse_broken_json_and_error_object_are_errors() {
+        let err = parse_sse_data("{not json").unwrap_err();
+        assert!(matches!(err, ProviderError::Sse(_)));
+        let err = parse_sse_data(r#"{"error":{"message":"boom"}}"#).unwrap_err();
+        assert!(err.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn request_messages_maps_history_tool_calls_and_results() {
+        let calls = vec![ToolCall {
+            id: "c1".to_string(),
+            name: "read".to_string(),
+            arguments: r#"{"path":"a.txt"}"#.to_string(),
+        }];
+        let result = ToolResult {
+            tool_call_id: "c1".to_string(),
+            name: "read".to_string(),
+            content: "hello".to_string(),
+            is_error: false,
+        };
+        let messages = vec![
+            Message {
+                role: "user".to_string(),
+                content: "read it".to_string(),
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: serde_json::to_string(&calls).unwrap_or_default(),
+            },
+            Message {
+                role: "tool".to_string(),
+                content: serde_json::to_string(&result).unwrap_or_default(),
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: "done".to_string(),
+            },
+        ];
+        let mapped = request_messages(&messages);
+        assert_eq!(mapped.len(), 4);
+        assert_eq!(mapped[0]["role"], "user");
+        assert_eq!(mapped[1]["role"], "assistant");
+        assert_eq!(mapped[1]["function_call"]["name"], "read");
+        assert_eq!(
+            mapped[1]["function_call"]["arguments"],
+            r#"{"path":"a.txt"}"#
+        );
+        assert_eq!(mapped[2]["role"], "function");
+        assert_eq!(mapped[2]["name"], "read");
+        assert_eq!(mapped[2]["content"], "hello");
+        assert_eq!(mapped[3]["content"], "done");
+    }
+
+    #[test]
+    fn request_body_includes_functions_only_for_agent_steps() {
+        let p = GigaChatProvider::new("cid", "secret");
+        let messages = vec![Message {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }];
+        let with = p.request_body(&messages, true);
+        assert_eq!(with["stream"], true);
+        assert_eq!(with["functions"].as_array().map(|a| a.len()), Some(4));
+        let without = p.request_body(&messages, false);
+        assert!(without.get("functions").is_none());
+    }
+
+    #[test]
     fn provider_new_and_cache_clear_does_not_panic() {
         let p = GigaChatProvider::new("cid", "csecret");
         p.clear_token_cache();
+        // Пустой auth-эндпоинт -> мгновенная ошибка OAuth без сети и без
+        // 120-секундного таймаута (тест не зависит от доступности Сбербанка).
+        let p = p
+            .with_endpoints("http://127.0.0.1:1/oauth", "http://127.0.0.1:1/api")
+            .with_timeout_secs(2);
         let rt = tokio::runtime::Runtime::new().expect("test runtime");
         let token = CancellationToken::new();
         let err = rt.block_on(p.ensure_token(&token));
@@ -496,5 +955,236 @@ mod tests {
             p.stream_text("hi", &token),
             Err(ProviderError::Cancelled)
         ));
+    }
+
+    // ------------------------------------------------------------------
+    // Локальный mock HTTP-сервер: проверяет реальный сетевой путь провайдера
+    // (заголовок Bearer, потоковые чанки, битый JSON, обрыв стрима) без
+    // внешней сети.
+    // ------------------------------------------------------------------
+
+    /// Ответить на одно соединение заданным сырым HTTP-ответом. Если задан
+    /// `require_bearer`, на запрос без `Authorization: Bearer <...>` сервер
+    /// отвечает 401 — тест ловит забытый токен.
+    async fn spawn_server(
+        response: String,
+        require_bearer: Option<&'static str>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock listener bind");
+        let addr = listener.local_addr().expect("mock listener addr");
+        let handle = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let authorized = require_bearer
+                    .map(|bearer| {
+                        request
+                            .contains(&format!("authorization: bearer {}", bearer.to_lowercase()))
+                    })
+                    .unwrap_or(true);
+                let reply = if authorized {
+                    response.into_bytes()
+                } else {
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                };
+                let _ = socket.write_all(&reply).await;
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn sse_response(events: &[String]) -> String {
+        let mut body = String::from(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        );
+        for event in events {
+            body.push_str("data: ");
+            body.push_str(event);
+            body.push_str("\n\n");
+        }
+        body
+    }
+
+    async fn collect_stream(mut stream: SseStream) -> (String, Option<ProviderError>) {
+        let mut text = String::new();
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => text.push_str(&chunk),
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        (text, error)
+    }
+
+    #[tokio::test]
+    async fn stream_text_streams_sse_chunks_with_bearer_token() {
+        let events = vec![
+            json!({"choices":[{"delta":{"content":"Hel"}}]}).to_string(),
+            json!({"choices":[{"delta":{"content":"lo"}}]}).to_string(),
+            "[DONE]".to_string(),
+        ];
+        let (url, server) = spawn_server(sse_response(&events), Some("test-token")).await;
+        let provider = GigaChatProvider::new("cid", "sec")
+            .with_endpoints("http://127.0.0.1:1/oauth", &url)
+            .with_timeout_secs(5);
+        provider.seed_token("test-token", unix_secs() + 3600);
+        let token = CancellationToken::new();
+        let stream = provider.stream_text("hi", &token).expect("stream starts");
+        let (text, error) = collect_stream(stream).await;
+        assert!(error.is_none(), "unexpected error: {error:?}");
+        assert_eq!(text, "Hello");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn model_step_assembles_function_call_for_tool_loop() {
+        let events = vec![
+            json!({"choices":[{"delta":{"function_call":{"name":"read","arguments":"{\"pa"}}}]})
+                .to_string(),
+            json!({"choices":[{"delta":{"function_call":{"arguments":"th\":\"a.txt\"}"}}}]})
+                .to_string(),
+            "[DONE]".to_string(),
+        ];
+        let (url, server) = spawn_server(sse_response(&events), Some("test-token")).await;
+        let provider = GigaChatProvider::new("cid", "sec")
+            .with_endpoints("http://127.0.0.1:1/oauth", &url)
+            .with_timeout_secs(5);
+        provider.seed_token("test-token", unix_secs() + 3600);
+        let token = CancellationToken::new();
+        let step = provider
+            .step(
+                &[Message {
+                    role: "user".to_string(),
+                    content: "read a.txt".to_string(),
+                }],
+                &token,
+            )
+            .await
+            .expect("step ok");
+        match step {
+            StepResponse::ToolCalls(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "read");
+                assert_eq!(calls[0].arguments, r#"{"path":"a.txt"}"#);
+            }
+            StepResponse::Text(text) => panic!("expected tool call, got text: {text}"),
+        }
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn model_step_missing_bearer_is_reported_not_silent() {
+        let events = vec![json!({"choices":[{"delta":{"content":"x"}}]}).to_string()];
+        let (url, server) = spawn_server(sse_response(&events), Some("right-token")).await;
+        let provider = GigaChatProvider::new("cid", "sec")
+            .with_endpoints("http://127.0.0.1:1/oauth", &url)
+            .with_timeout_secs(5);
+        provider.seed_token("wrong-token", unix_secs() + 3600);
+        let token = CancellationToken::new();
+        let err = provider
+            .step(
+                &[Message {
+                    role: "user".to_string(),
+                    content: "hi".to_string(),
+                }],
+                &token,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("401"), "got: {err}");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn broken_sse_json_surfaces_error_then_closes() {
+        let (url, server) =
+            spawn_server(sse_response(&["{not json}".to_string()]), Some("t")).await;
+        let provider = GigaChatProvider::new("cid", "sec")
+            .with_endpoints("http://127.0.0.1:1/oauth", &url)
+            .with_timeout_secs(5);
+        provider.seed_token("t", unix_secs() + 3600);
+        let token = CancellationToken::new();
+        let stream = provider.stream_text("hi", &token).expect("stream starts");
+        let (text, error) = collect_stream(stream).await;
+        assert!(text.is_empty());
+        assert!(matches!(error, Some(ProviderError::Sse(_))));
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_keeps_received_chunks_and_closes_cleanly() {
+        // Нет [DONE] и нет Content-Length: соединение закрывается после куска.
+        let events = vec![json!({"choices":[{"delta":{"content":"partial"}}]}).to_string()];
+        let (url, server) = spawn_server(sse_response(&events), Some("t")).await;
+        let provider = GigaChatProvider::new("cid", "sec")
+            .with_endpoints("http://127.0.0.1:1/oauth", &url)
+            .with_timeout_secs(5);
+        provider.seed_token("t", unix_secs() + 3600);
+        let token = CancellationToken::new();
+        let stream = provider.stream_text("hi", &token).expect("stream starts");
+        let (text, error) = collect_stream(stream).await;
+        assert_eq!(text, "partial");
+        assert!(error.is_none(), "clean EOF must not be an error");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn ensure_token_exchanges_oauth_and_caches_millisecond_expiry() {
+        let now = unix_secs();
+        let body = json!({
+            "access_token": "oauth-token",
+            "expires_at": now.saturating_add(3600).saturating_mul(1000),
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (url, server) = spawn_server(response, None).await;
+        // auth и api смотрят на один mock: ensure_token делает один запрос.
+        let provider = GigaChatProvider::new("cid", "sec")
+            .with_endpoints(&format!("{url}/oauth"), &format!("{url}/api"))
+            .with_timeout_secs(5);
+        let token = CancellationToken::new();
+        let first = provider.ensure_token(&token).await.expect("oauth ok");
+        assert_eq!(first, "oauth-token");
+        // Сервер уже закрыт: второй вызов обязан взять токен из кэша.
+        let second = provider.ensure_token(&token).await.expect("cached token");
+        assert_eq!(second, "oauth-token");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn ensure_token_cancelled_during_oauth_is_clean() {
+        let (url, server) = spawn_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            None,
+        )
+        .await;
+        let provider = GigaChatProvider::new("cid", "sec")
+            .with_endpoints(&format!("{url}/oauth"), &format!("{url}/api"))
+            .with_timeout_secs(5);
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(matches!(
+            provider.ensure_token(&token).await,
+            Err(ProviderError::Cancelled)
+        ));
+        // Отменённый запрос не соединяется с сервером — не ждём accept.
+        server.abort();
     }
 }

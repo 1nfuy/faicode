@@ -14,7 +14,6 @@
 //! No blocking IO in async: stdin/config reading is tokio::fs/tokio::io,
 //! Ctrl-C is tokio::signal. No unwrap/expect. Colors only in src/theme.rs.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -65,7 +64,11 @@ struct CliArgs {
 /// Разбор аргументов командной строки (R8). Ошибка — текст в stderr и код 1
 /// (только коды 0/1/3 по R8), не паника.
 fn parse_args() -> Result<CliArgs, String> {
-    let mut argv: Vec<String> = std::env::args().collect();
+    // args_os + lossy: не паникуем на не-UTF8 аргументах (Windows может
+    // передать произвольные UTF-16), просто показываем замену символов.
+    let mut argv: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let tokens = argv.split_off(1);
     parse_tokens(&tokens)
 }
@@ -123,15 +126,27 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
             "--model" => args.model = Some(flag_value(&mut iter, "--model")?),
             "--temperature" => {
                 let raw = flag_value(&mut iter, "--temperature")?;
-                args.temperature = Some(raw.parse::<f64>().map_err(|_| {
+                let value = raw.parse::<f64>().map_err(|_| {
                     format!("{BIN_NAME}: --temperature требует число, получено {raw}")
-                })?);
+                })?;
+                if !value.is_finite() || !(0.0..=2.0).contains(&value) {
+                    return Err(format!(
+                        "{BIN_NAME}: --temperature должно быть числом 0..=2, получено {raw}"
+                    ));
+                }
+                args.temperature = Some(value);
             }
             "--timeout" => {
                 let raw = flag_value(&mut iter, "--timeout")?;
-                args.timeout_secs = Some(raw.parse::<u64>().map_err(|_| {
+                let value = raw.parse::<u64>().map_err(|_| {
                     format!("{BIN_NAME}: --timeout требует целое число секунд, получено {raw}")
-                })?);
+                })?;
+                if value == 0 {
+                    return Err(format!(
+                        "{BIN_NAME}: --timeout должно быть больше нуля, получено {raw}"
+                    ));
+                }
+                args.timeout_secs = Some(value);
             }
             "--leeway" => {
                 let raw = flag_value(&mut iter, "--leeway")?;
@@ -189,15 +204,15 @@ async fn read_prompt_from_stdin() -> String {
         line.clear();
         match reader.read_line(&mut line).await {
             Ok(0) => break, // EOF
-            Ok(_) => lines.push(line.clone()),
+            Ok(_) => {
+                // read_line сохраняет \n (и \r\n) — убираем только перевод
+                // строки, иначе join("\n") удваивает пустые строки.
+                lines.push(line.trim_end_matches(['\n', '\r']).to_string())
+            }
             Err(_) => break,
         }
     }
-    if lines.is_empty() {
-        String::new()
-    } else {
-        lines.join("\n")
-    }
+    lines.join("\n")
 }
 
 /// Прочее headless-прогона (R8) — общий путь для `--headless`: конфиг уже
@@ -220,19 +235,37 @@ async fn run_headless_mode(config: &faicode::config::Config, prompt: String) -> 
 /// Напечатать результат headless-прогона (R8): ровно одна JSON-строка в stdout
 /// (контракт R8 — «JSON в stdout»), пояснение — в stderr. Возвращает код для
 /// `process::exit` (0 / 1 / 3 — других кодов не бывает).
-fn emit(out: &HeadlessOutput) -> i32 {
-    // JSON всегда одна строка (проверено r8-тестами); println! не добавляет
-    // ничего лишнего к валидности.
-    println!("{}", out.json);
+async fn emit(out: &HeadlessOutput) -> i32 {
+    // JSON всегда одна строка (проверено r8-тестами). Пишем через tokio::io,
+    // чтобы не делать блокирующий IO в async-main, и явно флашим до exit.
+    write_stream(&format!("{}\n", out.json), false).await;
     if out.code != 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "{BIN_NAME}: exit {code}: {json}",
-            code = out.code,
-            json = out.json
-        );
+        write_stream(
+            &format!(
+                "{BIN_NAME}: exit {code}: {json}\n",
+                code = out.code,
+                json = out.json
+            ),
+            true,
+        )
+        .await;
     }
     out.code
+}
+
+/// Записать текст в stdout (`stderr == false`) или stderr и флашнуть.
+async fn write_stream(text: &str, stderr: bool) {
+    use tokio::io::AsyncWriteExt;
+
+    if stderr {
+        let mut stream = tokio::io::stderr();
+        let _ = stream.write_all(text.as_bytes()).await;
+        let _ = stream.flush().await;
+    } else {
+        let mut stream = tokio::io::stdout();
+        let _ = stream.write_all(text.as_bytes()).await;
+        let _ = stream.flush().await;
+    }
 }
 
 #[tokio::main]
@@ -247,26 +280,30 @@ async fn main() {
                 json: format_headless_error(&message),
                 code: 1,
             };
-            let code = emit(&out);
+            let code = emit(&out).await;
             std::process::exit(code);
         }
     };
     if args.help {
         // Справка — не прогон: текст в stdout, код 0 (R8: 0 — успех).
-        println!(
+        write_stream(
             "faicode — TUI agent (R7) with headless mode (R8)\n\
              usage: faicode [--tui | --headless] [--prompt TEXT] [--workspace PATH]\n\
                             [--config PATH] [--client-id ID] [--client-secret SECRET]\n\
                             [--auth-endpoint URL] [--api-endpoint URL] [--model NAME]\n\
                             [--temperature N] [--timeout SECS] [--leeway SECS] [--theme light|dark]\n\
                             [--help] [--version]\n\
-             TUI by default; headless: stdout is one JSON line {{\"result\":\"...\"}} / {{\"error\":\"...\"}}\n\
-             exit codes: 0 — success, 1 — error, 3 — cancelled\n"
-        );
+             TUI by default; --headless prints one JSON line to stdout\n\
+             {{\"result\":\"...\"}} / {{\"error\":\"...\"}}; if both --tui and --headless\n\
+             are given, --tui wins.\n\
+             exit codes: 0 — success, 1 — error, 3 — cancelled\n",
+            false,
+        )
+        .await;
         std::process::exit(0);
     }
     if args.version {
-        println!("faicode {}\n", env!("CARGO_PKG_VERSION"));
+        write_stream(&format!("faicode {}\n\n", env!("CARGO_PKG_VERSION")), false).await;
         std::process::exit(0);
     }
 
@@ -278,26 +315,27 @@ async fn main() {
                 json: format_headless_error(&format!("config: {message}")),
                 code: 1,
             };
-            let code = emit(&out);
-            let _ = writeln!(std::io::stderr(), "{BIN_NAME}: config: {message}");
+            let code = emit(&out).await;
+            write_stream(&format!("{BIN_NAME}: config: {message}\n"), true).await;
             std::process::exit(code);
         }
     };
 
-    if args.headless {
+    // Явный --tui имеет приоритет над --headless (обо флага сразу — TUI).
+    if args.headless && !args.tui {
         // Headless (R8): промпт аргументом/stdin — как раньше; workspace из конфига.
         let prompt = match args.prompt {
             Some(p) => p,
             None => read_prompt_from_stdin().await,
         };
         let out = run_headless_mode(&config, prompt).await;
-        let code = emit(&out);
+        let code = emit(&out).await;
         std::process::exit(code);
     }
 
     // TUI по умолчанию (R7): живой агент в трёх зонах, Ctrl-C — отмена/выход.
     if let Err(e) = run_app(&config, args.prompt).await {
-        let _ = writeln!(std::io::stderr(), "{BIN_NAME}: tui: {e}");
+        write_stream(&format!("{BIN_NAME}: tui: {e}\n"), true).await;
         std::process::exit(1);
     }
     std::process::exit(0);
@@ -393,6 +431,15 @@ mod tests {
         assert!(err.contains("--leeway требует значение"));
         let err = parse_tokens(&["--model".to_string()]).unwrap_err();
         assert!(err.contains("--model требует значение"));
+        let err = parse_tokens(&["--temperature".to_string(), "NaN".to_string()]).unwrap_err();
+        assert!(err.contains("0..=2"), "NaN temperature rejected: {err}");
+        let err = parse_tokens(&["--temperature".to_string(), "3.5".to_string()]).unwrap_err();
+        assert!(
+            err.contains("0..=2"),
+            "out-of-range temperature rejected: {err}"
+        );
+        let err = parse_tokens(&["--timeout".to_string(), "0".to_string()]).unwrap_err();
+        assert!(err.contains("больше нуля"), "zero timeout rejected: {err}");
     }
 
     /// Собрать (актуальный) бинарник fai для bin-тестов R8.
@@ -410,26 +457,67 @@ mod tests {
         static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
         BIN.get_or_init(|| {
             let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let cand = manifest
-                .join("target")
-                .join("debug")
-                .join(if cfg!(windows) {
-                    "faicode.exe"
-                } else {
-                    "faicode"
-                });
-            let built = std::process::Command::new("cargo")
-                .args(["build", "--bin", "faicode"])
-                .current_dir(&manifest)
-                .output();
-            match built {
-                Ok(o) if o.status.success() && cand.exists() => cand,
-                _ => panic!(
-                    "R8: не удалось собрать актуальный бинарник fai (cargo build --bin fai): {:?}",
-                    cand
-                ),
+            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| manifest.join("target"));
+            let name = if cfg!(windows) {
+                "faicode.exe"
+            } else {
+                "faicode"
+            };
+            // Обычный путь: debug-сборка актуального бинарника.
+            if let Some(path) = build_profile(&manifest, &target_dir, "debug", name) {
+                if binary_executable(&path) {
+                    return path;
+                }
             }
+            // Среда может запрещать запуск свежесобранного debug-артефакта
+            // (антивирус блокирует PE до вердикта). Release-сборка того же
+            // исходника — честная замена: R8 проверяет поведение CLI, а не
+            // профиль оптимизации.
+            if let Some(path) = build_profile(&manifest, &target_dir, "release", name) {
+                if binary_executable(&path) {
+                    return path;
+                }
+            }
+            panic!(
+                "R8: не удалось собрать/запустить актуальный бинарник faicode \
+                 (ни debug, ни release) в {}",
+                target_dir.display()
+            )
         })
+    }
+
+    /// Собрать `faicode` в профиль (`debug`/`release`) и вернуть путь к нему.
+    fn build_profile(
+        manifest: &std::path::Path,
+        target_dir: &std::path::Path,
+        profile: &str,
+        name: &str,
+    ) -> Option<std::path::PathBuf> {
+        let mut build = std::process::Command::new("cargo");
+        build.args(["build", "--bin", "faicode"]);
+        if profile == "release" {
+            build.arg("--release");
+        }
+        let output = build.current_dir(manifest).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let path = target_dir.join(profile).join(name);
+        path.exists().then_some(path)
+    }
+
+    /// Артефакт действительно можно запустить (не заблокирован средой).
+    fn binary_executable(path: &std::path::Path) -> bool {
+        std::process::Command::new(path)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
 
     /// Запустить бинарник fai с таймаутом (R8 «не зависание»): висящий

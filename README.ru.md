@@ -12,7 +12,7 @@
   <!-- стек и контракт -->
   <img src="https://img.shields.io/badge/rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT">
-  <img src="https://img.shields.io/badge/tests-60%20passed-brightgreen" alt="tests: 60 passed">
+  <img src="https://img.shields.io/badge/tests-89%20passed-brightgreen" alt="tests: 89 passed">
   <img src="https://img.shields.io/badge/stdout-JSON%200%2F1%2F3-blueviolet" alt="stdout: one JSON line, exit 0/1/3">
   <img src="https://img.shields.io/badge/async-tokio-blue" alt="async: tokio">
   <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-informational" alt="platform: windows | linux | macos">
@@ -22,9 +22,12 @@
 > цветами из палитры FAI. Фон каждой зоны залит `theme.bg` — текст читаем на
 > светлой и тёмной палитре, набираемый промпт виден сразу в зоне «ввод». Ввод
 > уходит в живой агентский цикл «модель → вызов тула → результат → продолжение»
-> поверх провайдера **GigaChat** (OAuth + SSE-стрим по кускам), инструменты
-> read/write/list/bash заперты в песочнице workspace, Ctrl-C отменяет запрос и
-> восстанавливает терминал. Скорость — async Rust (tokio): ни одного
+> поверх провайдера **GigaChat** (OAuth + настоящий SSE-стрим, включая сборку
+> потокового `function_call`), инструменты read/write/list/bash заперты в
+> песочнице workspace, история диалога переживает запросы (ограничена, только
+> целые ходы), Ctrl-C отменяет запрос и восстанавливает терминал. UI остаётся
+> отзывчивым, пока модель думает (`tokio::select!` по клавишам, завершению
+> агента и тику спиннера). Скорость — async Rust (tokio): ни одного
 > блокирующего IO в async-путях.
 >
 > Headless-режим (`--headless`) остался: одна JSON-строка в stdout и коды
@@ -36,10 +39,10 @@
 
 | # | Требование | Реализация |
 |---|---|---|
-| R1 | OAuth-токен GigaChat и SSE-стрим текста по кускам | [`src/provider.rs`](src/provider.rs) (`GigaChatProvider`: `ensure_token`, `stream_text`) |
-| R2 | Цикл «вызов тула → результат → продолжение» | [`src/agent.rs`](src/agent.rs) (`Agent::run`), вживую в TUI [`src/app.rs`](src/app.rs) |
+| R1 | OAuth-токен GigaChat и SSE-стрим текста по кускам | [`src/provider.rs`](src/provider.rs) (`ensure_token`, `stream_text`, `Model::step` с function calling) |
+| R2 | Цикл «вызов тула → результат → продолжение» | [`src/agent.rs`](src/agent.rs) (`Agent::run_conversation`), вживую в TUI [`src/app.rs`](src/app.rs) с историей диалога [`src/session.rs`](src/session.rs) |
 | R3 | Битый JSON в аргументах тула → ретрай с текстом ошибки, максимум 3, не паника | [`src/agent.rs`](src/agent.rs) (`MAX_ARGUMENT_RETRIES`) |
-| R4 | Путь вне workspace или симлинк наружу → отказ | [`src/tools.rs`](src/tools.rs) (`check_path`, `resolve_within`) |
+| R4 | Путь вне workspace или симлинк наружу → отказ | [`src/tools.rs`](src/tools.rs) (`check_path`, `resolve_within`, async `resolve_within_async`) |
 | R5 | Лимит 40 шагов → чистый выход, не зависание | [`src/agent.rs`](src/agent.rs) (`MAX_AGENT_STEPS`) |
 | R6 | Инструменты read, write, list, bash | [`src/tools.rs`](src/tools.rs) |
 | R7 | TUI: три зоны, Rounded-рамки, цвета из theme, Ctrl-C восстанавливает терминал | [`src/tui.rs`](src/tui.rs) + [`src/theme.rs`](src/theme.rs) |
@@ -57,7 +60,7 @@
 ```sh
 cargo build              # debug: target/debug/faicode
 cargo build --release    # оптимизированный: target/release/faicode
-cargo test               # 60 тестов: unit + приёмочные на бинарнике
+cargo test               # 89 тестов: unit + приёмочные на бинарнике
 ```
 
 Как ещё можно собрать — см. [Сборка](#сборка).
@@ -72,9 +75,13 @@ FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... faicode   # провайдер наст�
 ```
 
 Зоны (R7): **лог** (всё доступное место сверху; при старте — многострочный
-ASCII-баннер faicode), **статус** (строка над вводом), **ввод** (последняя
-строка — набираемый текст виден сразу, акцентный цвет на фоне темы). Ответ
-модели дописывается в лог с `◯ `, запрос — с `▸ `, ошибки — с `✖ `.
+ASCII-баннер faicode; длинные строки переносятся, вид автопрокручивается к
+последнему сообщению), **статус** (строка над вводом; модель, workspace,
+спиннер и секунды запроса, пока он идёт), **ввод** (последняя строка —
+набираемый текст виден сразу, акцентный цвет на фоне темы). Ответ модели
+дописывается в лог с `◯ `, запрос — с `▸ `, ошибки — с `✖ `. Диалог
+многоходовый: предыдущие вопросы и ответы уходят со следующим запросом
+(история ограничена и всегда начинается с сообщения `user`).
 
 Клавиши:
 
@@ -121,7 +128,7 @@ Rust, работают все стандартные сборки cargo:
 | запуск с флагами | `cargo run -- --headless --prompt hi` | всё после `--` уходит в CLI `faicode` |
 | установка локально | `cargo install --path .` | кладёт `faicode` в `~/.cargo/bin` (добавить в PATH) |
 | установка из реестра | `cargo install faicode` | заработает после `cargo publish` на crates.io |
-| тесты | `cargo test` | 60 тестов (unit + приёмочные на бинарнике) |
+| тесты | `cargo test` | 89 тестов (unit + приёмочные на бинарнике) |
 | проверка форматирования | `cargo fmt --check` | то же, что гоняет CI |
 
 Кросс-компиляция — как для любого Rust-бинарника: добавить таргет и собрать:
@@ -170,14 +177,19 @@ cargo build --release --target aarch64-apple-darwin
 src/
   main.rs    CLI: TUI по умолчанию / --headless; коды 0/1/3; справка и версия; --bin faicode
   lib.rs     публичные типы крейта (re-export модулей)
-  app.rs     TUI-цикл (R7 + живой агент): события, ввод, отрисовка, Ctrl-C/T/L/U, ASCII-баннер
-  agent.rs   цикл R2/R3/R5: Model/Tool трейт, MAX_AGENT_STEPS=40, ретраи=3
-  provider.rs GigaChat (R1): OAuth-обмен (настройки из Config) + SSE-стрим chat/completions
-  tools.rs   read/write/list/bash (R6), песочница workspace (R4), отказ симлинкам
-  tui.rs     TUI-примитивы (R7): 3 зоны, Rounded-рамки, заливка фона theme.bg, Ctrl-C
+  app.rs     TUI-цикл (R7 + живой агент): select! по клавишам/агенту/спиннеру,
+             ввод, отрисовка, Ctrl-C/T/L/U, баннер, защита от устаревших результатов
+  agent.rs   цикл R2/R3/R5: Model/Tool трейт, многоходовая история, отмена,
+             MAX_AGENT_STEPS=40, ретраи=3
+  provider.rs GigaChat (R1): OAuth-обмен + настоящий SSE-стрим (Bearer),
+             сборка потокового function_call -> StepResponse::ToolCalls
+  tools.rs   read/write/list/bash (R6), песочница workspace (R4), async-резолв
+             путей, отказ симлинкам, отмена шелла, лимит вывода 64 КиБ
+  tui.rs     TUI-примитивы (R7): 3 зоны, Rounded-рамки, theme.bg, перенос,
+             автопрокрутка, курсор, Ctrl-C
   theme.rs   🎨 палитра FAI (ФИИ МГУ): светлая по умолчанию + тёмная — только здесь цвета
-  config.rs  настройки: CLI/env/файл/дефолты (R1/R8)
-  session.rs состояние диалога и отмена через CancellationToken
+  config.rs  настройки: CLI/env/файл/дефолты (R1/R8), FAI_CONFIG, валидация
+  session.rs ограниченная многоходовая история + хелпер отмены
 ```
 
 ## 🧪 Тесты
@@ -185,19 +197,21 @@ src/
 Приёмочные тесты живут рядом с кодом (`#[cfg(test)]` в `src/*`, bin-тесты в
 [`src/main.rs`](src/main.rs)) — по одному на каждое R1–R8:
 
-- 🧪 mock-провайдер и SSE-фикстуры: нормальный ответ, битый JSON, обрыв стрима, отмена токена до сети
-- 📁 песочница R4: `..`-выход, абсолютные пути, симлинки наружу, отказ без паники
+- 🧪 mock-провайдер и SSE-фикстуры: Bearer-авторизация, нормальный ответ, битый JSON, обрыв стрима, отмена токена до/во время сети, кэш `expires_at` в миллисекундах, сборка function_call
+- 📁 песочница R4: `..`-выход, абсолютные пути, симлинки наружу, отказ без паники (в т.ч. через async-резолвер)
 - 🔁 R3: битые аргументы → текст ошибки в результат, ретрай ≤ 3, не паника
-- 🧮 R5: зацикленная модель → выход по лимиту шагов кодом 1, не зависание (тест с таймаутом)
-- 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, заливка фона, Ctrl-C восстанавливает терминал
+- 🧮 R5/R2: зацикленная модель → выход по лимиту шагов кодом 1; отмена прерывает шаг модели, игнорирующий токен; многоходовая история дописывается корректно
+- 🧰 R6: round-trip write/list, JSON-экранирование имён, отмена шелла реально убивает процесс, маркер лимита вывода
+- 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, заливка фона, автопрокрутка, клампинг курсора, Ctrl-C восстанавливает терминал
 - 🧾 R8: `cargo test` сам собирает актуальный `target/debug/faicode` и гоняет его без сети/секретов: пустой client_id → код 1 c одной JSON-строкой, битый флаг → код 1, `--help`/`--version` → код 0; headless с пустым промптом → код 1
-- ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, workspace пуст до `load`
+- ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, `FAI_CONFIG`, NaN temperature / нулевой timeout отвергаются, workspace пуст до `load`
+- 🧠 session: ограничение истории сохраняет целые ходы; TUI игнорирует устаревшие результаты отменённых прогонов
 
 ## 📦 Публикация
 
 После `git push` на GitHub динамические плашки загорятся сами:
 
-- **CI** — [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `cargo fmt --check` + `cargo build --all-targets` + `cargo test` на Ubuntu и Windows. Бейдж CI в шапке ведёт на `OWNER/REPO` — после push замени на свой путь (картинка статическая «cargo test» уже показывает 60 passed, так что README не битый и до этого).
+- **CI** — [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `cargo fmt --check` + `cargo build --all-targets` + `cargo test` на Ubuntu и Windows. Бейдж CI в шапке ведёт на `OWNER/REPO` — после push замени на свой путь (картинка статическая «cargo test» уже показывает 89 passed, так что README не битый и до этого).
 - **crates.io / docs.rs** — загорятся после `cargo publish` (бейджи уже канонические).
 
 ## 📄 Лицензия

@@ -12,6 +12,7 @@
 //! Никаких unwrap/expect вне тестов.
 
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -70,13 +71,63 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// Канонизированный workspace (если ФС позволяет) либо лексически
 /// нормализованный — сравнение в любом случае без `..`. На Windows
 /// `canonicalize` отдаёт verbatim-форму `\\?\`, для сравнений приводим к
-/// обычному виду.
+/// обычному виду. Синхронная версия — для публичного API/тестов; async-путь
+/// инструментов использует [`canonical_workspace_async`] (no blocking IO).
 fn workspace_root(ws: &Path) -> PathBuf {
     let canon = match ws.canonicalize() {
         Ok(c) => c,
         Err(_) => normalize_path(ws),
     };
     to_normal_form(&canon)
+}
+
+/// Лексический абсолютный корень без обращения к ФС: конструкторы
+/// инструментов вызываются из async-контекста, поэтому ФС здесь не трогаем.
+/// Относительный workspace разрешается от текущего каталога процесса.
+fn lexical_root(ws: &Path) -> PathBuf {
+    let absolute = if ws.is_absolute() {
+        ws.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(ws),
+            Err(_) => ws.to_path_buf(),
+        }
+    };
+    to_normal_form(&normalize_path(&absolute))
+}
+
+/// Async-канонизация workspace (R4): инструменты не делают блокирующих
+/// вызовов ФС в async-путях (AGENTS.md), поэтому корень резолвится через
+/// `tokio::fs`.
+async fn canonical_workspace_async(ws: &Path) -> PathBuf {
+    let canon = match fs::canonicalize(ws).await {
+        Ok(c) => c,
+        Err(_) => lexical_root(ws),
+    };
+    to_normal_form(&normalize_path(&canon))
+}
+
+/// «Путь внутри корня» с корректной границей компонентов и
+/// регистронезависимым сравнением на Windows (_ROOT и root — один каталог).
+fn path_within(root: &Path, candidate: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let root = root.to_string_lossy().to_lowercase();
+        let candidate = candidate.to_string_lossy().to_lowercase();
+        let root = root.trim_end_matches(['\\', '/']);
+        let candidate = candidate.trim_end_matches(['\\', '/']);
+        if candidate == root {
+            return true;
+        }
+        match candidate.strip_prefix(root) {
+            Some(rest) => rest.starts_with('\\') || rest.starts_with('/'),
+            None => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
 }
 
 /// Приводит verbatim-форму Windows (`\\?\C:\...`) к обычному пути, чтобы
@@ -112,7 +163,7 @@ pub fn resolve_within(workspace: &Path, path: &str) -> anyhow::Result<PathBuf> {
         ws.join(path)
     };
     let raw = to_normal_form(&normalize_path(&raw));
-    if !raw.starts_with(&ws) {
+    if !path_within(&ws, &raw) {
         anyhow::bail!(ToolError::OutsideWorkspace(raw));
     }
     // Самый глубокий существующий префикс канонизируем, чтобы поймать симлинк,
@@ -127,7 +178,43 @@ pub fn resolve_within(workspace: &Path, path: &str) -> anyhow::Result<PathBuf> {
     if cursor.exists() {
         if let Ok(real) = cursor.canonicalize() {
             let real = to_normal_form(&normalize_path(&real));
-            if !real.starts_with(&ws) {
+            if !path_within(&ws, &real) {
+                anyhow::bail!(ToolError::SymlinkEscape(raw));
+            }
+        }
+    }
+    Ok(raw)
+}
+
+/// Async-вариант [`resolve_within`] (R4): весь путь инструментов идёт через
+/// `tokio::fs`, без блокирующих `exists`/`canonicalize` в async-контексте.
+pub async fn resolve_within_async(workspace: &Path, path: &str) -> anyhow::Result<PathBuf> {
+    let ws = canonical_workspace_async(workspace).await;
+    let raw = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        ws.join(path)
+    };
+    let raw = to_normal_form(&normalize_path(&raw));
+    if !path_within(&ws, &raw) {
+        anyhow::bail!(ToolError::OutsideWorkspace(raw));
+    }
+    // Самый глубокий существующий префикс (async metadata), затем канонизация
+    // этого префикса — ловим симлинк наружу на любом уровне.
+    let mut cursor = raw.as_path();
+    loop {
+        if fs::symlink_metadata(cursor).await.is_ok() {
+            break;
+        }
+        match cursor.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cursor = p,
+            _ => break,
+        }
+    }
+    if fs::symlink_metadata(cursor).await.is_ok() {
+        if let Ok(real) = fs::canonicalize(cursor).await {
+            let real = to_normal_form(&normalize_path(&real));
+            if !path_within(&ws, &real) {
                 anyhow::bail!(ToolError::SymlinkEscape(raw));
             }
         }
@@ -138,6 +225,21 @@ pub fn resolve_within(workspace: &Path, path: &str) -> anyhow::Result<PathBuf> {
 /// Проверка «путь внутри workspace» без создания файла (удобно тестам/утилитам).
 pub fn is_within(workspace: &Path, path: &str) -> bool {
     resolve_within(workspace, path).is_ok()
+}
+
+/// Предел вывода команды, попадающего в контекст модели: защита от
+/// `yes`/`cat` огромного файла (R6).
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Обрезать вывод команды до [`MAX_TOOL_OUTPUT_BYTES`], сохранив валидную
+/// (lossy) UTF-8 строку и пометку об усечении.
+fn cap_output(bytes: &[u8]) -> String {
+    let limit = bytes.len().min(MAX_TOOL_OUTPUT_BYTES);
+    let mut text = String::from_utf8_lossy(&bytes[..limit]).into_owned();
+    if bytes.len() > limit {
+        text.push_str("\n… (output truncated)");
+    }
+    text
 }
 
 fn require_not_cancelled(token: &CancellationToken) -> anyhow::Result<()> {
@@ -168,7 +270,7 @@ pub struct ReadTool {
 impl ReadTool {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
-            workspace: workspace_root(&workspace.into()),
+            workspace: lexical_root(&workspace.into()),
         }
     }
 }
@@ -183,12 +285,11 @@ impl Tool for ReadTool {
         require_not_cancelled(token)?;
         let args: ReadArgs =
             parse_args(arguments).map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
-        let path =
-            resolve_within(&self.workspace, &args.path).map_err(|e| anyhow::anyhow!("{e}"))?;
-        if !path.exists() {
-            anyhow::bail!(ToolError::NotFound(path));
-        }
-        if !path.is_file() {
+        let path = resolve_within_async(&self.workspace, &args.path).await?;
+        let meta = fs::metadata(&path)
+            .await
+            .map_err(|_| anyhow::anyhow!(ToolError::NotFound(path.clone())))?;
+        if !meta.is_file() {
             anyhow::bail!(ToolError::NotAFile(path));
         }
         let content = fs::read_to_string(&path)
@@ -217,7 +318,7 @@ pub struct WriteTool {
 impl WriteTool {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
-            workspace: workspace_root(&workspace.into()),
+            workspace: lexical_root(&workspace.into()),
         }
     }
 }
@@ -232,8 +333,7 @@ impl Tool for WriteTool {
         require_not_cancelled(token)?;
         let args: WriteArgs =
             parse_args(arguments).map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
-        let path =
-            resolve_within(&self.workspace, &args.path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let path = resolve_within_async(&self.workspace, &args.path).await?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -266,7 +366,7 @@ pub struct ListTool {
 impl ListTool {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
-            workspace: workspace_root(&workspace.into()),
+            workspace: lexical_root(&workspace.into()),
         }
     }
 }
@@ -282,30 +382,39 @@ impl Tool for ListTool {
         let args: ListArgs =
             parse_args(arguments).map_err(|e| anyhow::anyhow!("arguments: invalid json: {e}"))?;
         let target = match args.path.as_deref() {
-            Some("") | None => self.workspace.clone(),
-            Some(p) => resolve_within(&self.workspace, p).map_err(|e| anyhow::anyhow!("{e}"))?,
+            Some("") | None => canonical_workspace_async(&self.workspace).await,
+            Some(p) => resolve_within_async(&self.workspace, p).await?,
         };
-        if !target.exists() {
-            anyhow::bail!(ToolError::NotFound(target));
-        }
-        if !target.is_dir() {
+        let meta = fs::metadata(&target)
+            .await
+            .map_err(|_| anyhow::anyhow!(ToolError::NotFound(target.clone())))?;
+        if !meta.is_dir() {
             anyhow::bail!(ToolError::NotADirectory(target));
         }
         let mut entries = fs::read_dir(&target)
             .await
             .with_context(|| format!("listing {}", target.display()))?;
-        let mut names: Vec<String> = Vec::new();
+        let mut names: Vec<(String, &'static str)> = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let kind = if entry.file_type().await?.is_dir() {
+            let file_type = entry.file_type().await?;
+            let kind = if file_type.is_dir() {
                 "dir"
+            } else if file_type.is_symlink() {
+                "symlink"
             } else {
                 "file"
             };
-            names.push(format!(r#"{{"name":"{name}","type":"{kind}"}}"#));
+            names.push((name, kind));
         }
-        names.sort();
-        Ok(format!("[{}]", names.join(",")))
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        // JSON собираем сериализатором, а не склейкой строк: имена файлов с
+        // кавычками/юникодом не ломают ответ модели (R6).
+        let json: Vec<serde_json::Value> = names
+            .iter()
+            .map(|(name, kind)| serde_json::json!({ "name": name, "type": kind }))
+            .collect();
+        Ok(serde_json::to_string(&json).context("serializing directory listing to json")?)
     }
 }
 
@@ -329,7 +438,7 @@ pub struct BashTool {
 impl BashTool {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
-            workspace: workspace_root(&workspace.into()),
+            workspace: lexical_root(&workspace.into()),
         }
     }
 }
@@ -349,19 +458,29 @@ impl Tool for BashTool {
             .filter(|c| !c.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!(ToolError::MissingField("command".to_string())))?;
         let mut cmd = new_shell_command(&command);
-        cmd.current_dir(&self.workspace);
-        let output = cmd
-            .output()
-            .await
-            .with_context(|| format!("running command: {command}"))?;
+        cmd.current_dir(&self.workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // При отмене future дропается вместе с ребёнком — команда не
+            // остаётся висеть в фоне (R6/R7).
+            .kill_on_drop(true);
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("spawning command: {command}"))?;
+        let output = tokio::select! {
+            _ = token.cancelled() => return Err(anyhow::anyhow!(ToolError::Cancelled)),
+            result = child.wait_with_output() => result
+                .with_context(|| format!("running command: {command}"))?,
+        };
         let mut text = format!("exit code: {}", output.status.code().unwrap_or(-1));
         if !output.stdout.is_empty() {
             text.push_str("\nstdout:\n");
-            text.push_str(&String::from_utf8_lossy(&output.stdout));
+            text.push_str(&cap_output(&output.stdout));
         }
         if !output.stderr.is_empty() {
             text.push_str("\nstderr:\n");
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
+            text.push_str(&cap_output(&output.stderr));
         }
         Ok(text.trim().to_string())
     }
@@ -396,7 +515,7 @@ pub struct Tools {
 impl Tools {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
-            workspace: workspace_root(&workspace.into()),
+            workspace: lexical_root(&workspace.into()),
         }
     }
 
@@ -656,6 +775,61 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert_eq!(names, TOOL_NAMES);
         assert_eq!(names, ["read", "write", "list", "bash"]);
+    }
+
+    #[tokio::test]
+    async fn r6_list_escapes_names_and_reports_symlinks() {
+        let ws = temp_workspace();
+        write_file(&ws, "with space.txt", "x");
+        write_file(&ws, "quote-юникод.txt", "x");
+        let tool = ListTool::new(&ws);
+        let token = CancellationToken::new();
+        let raw = tool.call(r#"{}"#, &token).await.unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        let names: Vec<&str> = parsed
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+            .collect();
+        assert!(names.contains(&"with space.txt"));
+        assert!(names.contains(&"quote-юникод.txt"));
+        assert!(parsed
+            .iter()
+            .all(|v| v.get("type").and_then(|t| t.as_str()).is_some()));
+    }
+
+    #[tokio::test]
+    async fn r6_bash_cancellation_kills_long_command() {
+        let ws = temp_workspace();
+        let tool = Tools::new(&ws).bash();
+        let token = CancellationToken::new();
+        let command = if cfg!(windows) {
+            r#"{"command":"ping -n 20 127.0.0.1"}"#
+        } else {
+            r#"{"command":"sleep 20"}"#
+        };
+        let handle = {
+            let token = token.clone();
+            let command = command.to_string();
+            tokio::spawn(async move { tool.call(&command, &token).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        token.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("cancelled bash must not hang")
+            .expect("task must not panic");
+        let err = result.expect_err("cancelled command should return an error");
+        assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn r6_output_is_capped_with_truncation_marker() {
+        let big = vec![b'a'; MAX_TOOL_OUTPUT_BYTES + 100];
+        let capped = cap_output(&big);
+        assert!(capped.contains("output truncated"));
+        assert!(capped.len() <= MAX_TOOL_OUTPUT_BYTES + 64);
+        let small = cap_output(b"ok");
+        assert_eq!(small, "ok");
     }
 
     #[tokio::test]

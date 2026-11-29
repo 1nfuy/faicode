@@ -1,30 +1,39 @@
-//! TUI-приложение (R7 + агент вживую): основной режим бинарника `fai`.
+//! TUI-приложение (R7 + агент вживую): основной режим бинарника `faicode`.
 //!
 //! Три зоны (лог / ввод / статус) с Rounded-рамками, цвета из theme; ввод
 //! печатных символов, Backspace/Enter/Esc, Ctrl-C (отмена работающего запроса
 //! или выход в простое), Ctrl-T (светлая/тёмная тема), Ctrl-L (очистить лог),
 //! Ctrl-U (очистить ввод). Запрос уходит в агентский цикл R2/R3/R5 на
 //! провайдере R1 с инструментами R6 и песочницей workspace R4; ответ
-//! дописывается в лог. Всё async (tokio), сеть — async reqwest; события
-//! терминала читаются отдельным потоком (не async-путь), канал — tokio mpsc.
-//! Никакого unwrap/expect, никакого блокирующего IO в async.
+//! дописывается в лог. История диалога переживает запросы (Session, R2/R7),
+//! каждый следующий промпт уходит вместе с предыдущими ходами.
+//!
+//! Цикл TUI — `tokio::select!` по событиям терминала, завершению агентского
+//! таска и тику спиннера: UI перерисовывается и принимает клавиши, пока
+//! модель думает, а готовый ответ появляется без нажатия клавиш.
+//!
+//! События терминала читаются отдельным потоком (блокирующий crossterm —
+//! не async-путь), канал — tokio mpsc. Никакого unwrap/expect, никакого
+//! блокирующего IO в async.
 
-use std::io::{self};
+use std::io;
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentError};
+use crate::agent::{Agent, AgentError, Message};
 use crate::config::Config;
 use crate::provider::GigaChatProvider;
+use crate::session::Session;
 use crate::tools::Tools;
 use crate::tui;
 
 /// ASCII-баннер (R7, «красивая надпись на несколько строк»): показывается в
-/// зоне лога при старте, пока туда не ушли первые строки промпта/ответа.
+/// зоне лога при старте; Ctrl-L возвращает его после очистки.
 const FAICODE_BANNER: &[&str] = &[
     "  ____        _        _                  ",
     " |  _ \\      (_)      | |                 ",
@@ -35,27 +44,251 @@ const FAICODE_BANNER: &[&str] = &[
     "                                          ",
 ];
 
-/// Событие от агентского таска к циклу отрисовки.
+/// Кадры спиннера, пока идёт запрос.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Период перерисовки спиннера/статуса.
+const TICK: Duration = Duration::from_millis(120);
+/// Предел длины ввода (в символах, не байтах).
+const MAX_INPUT_CHARS: usize = 512;
+
+/// Готовый ответ агента вместе с историей диалога после прогона.
+#[derive(Debug, Clone)]
+struct ConversationDone {
+    text: String,
+    history: Vec<Message>,
+}
+
+/// Событие от агентского таска к циклу отрисовки. `id` — номер запроса,
+/// чтобы поздний результат отменённого/устаревшего прогона не попал в UI.
 enum AppEvent {
-    /// Запрос завершён: `Ok(текст ответа)` / `Err(текст ошибки)`.
-    AgentDone(Result<String, String>),
+    AgentDone {
+        id: u64,
+        result: Result<ConversationDone, String>,
+    },
 }
 
 /// Прогнать один агентский запрос (R2/R3/R5 поверх R1 с инструментами R6 и
-/// песочницей R4). Чистая async-функция: только async шаг модели, без
-/// блокирующего IO. Отмена через `token` — чистый выход, не зависание.
+/// песочницей R4) с историей диалога. Чистая async-функция: только async шаги,
+/// без блокирующего IO. Отмена через `token` — чистый выход, не зависание.
 async fn run_agent_request(
     config: &Config,
     prompt: &str,
+    history: Vec<Message>,
     token: &CancellationToken,
-) -> Result<String, String> {
-    let model = std::sync::Arc::new(GigaChatProvider::from_config(config));
+) -> Result<ConversationDone, String> {
+    let model = Arc::new(GigaChatProvider::from_config(config));
     let tools = Tools::new(config.workspace.clone()).tools();
     let agent = Agent::new(model, tools);
-    match agent.run(prompt, token).await {
-        Ok(text) => Ok(text),
+    let mut messages = history;
+    match agent.run_conversation(&mut messages, prompt, token).await {
+        Ok(text) => Ok(ConversationDone {
+            text,
+            history: messages,
+        }),
         Err(AgentError::Cancelled) => Err("cancelled".to_string()),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Состояние TUI: лог, ввод, статус, текущий запрос и история диалога.
+struct UiState {
+    log: Vec<String>,
+    input: String,
+    status: String,
+    running: bool,
+    token: Option<CancellationToken>,
+    started: Option<Instant>,
+    session: Session,
+    active_run: Option<u64>,
+    next_run_id: u64,
+    spinner: usize,
+}
+
+impl UiState {
+    fn new(config: &Config) -> Self {
+        let mut log: Vec<String> = FAICODE_BANNER.iter().map(|s| (*s).to_string()).collect();
+        log.push(format!(
+            "model: {} · workspace: {}",
+            config.model,
+            config.workspace.display()
+        ));
+        Self {
+            log,
+            input: String::new(),
+            status: idle_status(config),
+            running: false,
+            token: None,
+            started: None,
+            session: Session::new(),
+            active_run: None,
+            next_run_id: 0,
+            spinner: 0,
+        }
+    }
+
+    /// Отправить введённый текст в агент. Возвращает `false`, если промпт
+    /// пуст или запрос уже идёт (ввод тогда не очищаем).
+    fn submit(&mut self, prompt: &str, config: &Config, tx: &UnboundedSender<AppEvent>) -> bool {
+        let prompt = prompt.trim();
+        if prompt.is_empty() || self.running {
+            return false;
+        }
+        self.log.push(format!("▸ {prompt}"));
+        self.status = "request to model…".to_string();
+        self.running = true;
+        self.started = Some(Instant::now());
+        self.spinner = 0;
+
+        let id = self.next_run_id;
+        self.next_run_id = self.next_run_id.wrapping_add(1);
+        self.active_run = Some(id);
+        let token = CancellationToken::new();
+        self.token = Some(token.clone());
+
+        let history = self.session.snapshot();
+        let config = config.clone();
+        let prompt = prompt.to_string();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = run_agent_request(&config, &prompt, history, &token).await;
+            let _ = tx.send(AppEvent::AgentDone { id, result });
+        });
+        true
+    }
+
+    /// Отменить текущий запрос (Ctrl-C). Поздний результат таска будет
+    /// проигнорирован, потому что `active_run` сброшен.
+    fn cancel(&mut self) {
+        if let Some(token) = self.token.take() {
+            token.cancel();
+        }
+        self.running = false;
+        self.active_run = None;
+        self.started = None;
+        self.status = "cancelled".to_string();
+    }
+
+    /// Применить завершение запроса; чужие/устаревшие id игнорируются.
+    fn finish(&mut self, id: u64, result: Result<ConversationDone, String>) {
+        if self.active_run != Some(id) {
+            return;
+        }
+        self.running = false;
+        self.token = None;
+        self.active_run = None;
+        self.started = None;
+        match result {
+            Ok(done) => {
+                if done.text.trim().is_empty() {
+                    self.log.push("◯ (empty response)".to_string());
+                } else {
+                    for line in done.text.lines() {
+                        self.log.push(format!("◯ {line}"));
+                    }
+                }
+                self.session.replace(done.history);
+                self.status = format!("done · {} messages in history", self.session.len());
+            }
+            Err(msg) if msg == "cancelled" => {
+                self.log.push("✖ cancelled".to_string());
+                self.status = "cancelled".to_string();
+            }
+            Err(msg) => {
+                self.log.push(format!("✖ {msg}"));
+                self.status = "error".to_string();
+            }
+        }
+    }
+
+    /// Строка статуса для нижней зоны: спиннер и время запроса, если идёт.
+    fn status_line(&self) -> String {
+        if !self.running {
+            return self.status.clone();
+        }
+        let frame = SPINNER[self.spinner % SPINNER.len()];
+        let elapsed = self.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+        format!("{frame} {} · {elapsed}s", self.status)
+    }
+
+    /// Вернуть баннер (Ctrl-L после очистки лога).
+    fn reset_log(&mut self) {
+        self.log.clear();
+        self.log
+            .extend(FAICODE_BANNER.iter().map(|s| (*s).to_string()));
+    }
+}
+
+/// Статус в простое: модель, workspace и доступные клавиши.
+fn idle_status(config: &Config) -> String {
+    format!(
+        "ready · {} · {} · Ctrl-T theme · Ctrl-L clear · Esc exit",
+        config.model,
+        config.workspace.display()
+    )
+}
+
+/// Обработать нажатие клавиши. `true` — выйти из TUI.
+fn handle_key(
+    key: &KeyEvent,
+    state: &mut UiState,
+    theme: &mut tui::Theme,
+    config: &Config,
+    tx: &UnboundedSender<AppEvent>,
+) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('c') if ctrl => {
+            // R7: в работе — отмена запроса, в простое — выход.
+            if state.running {
+                state.cancel();
+                false
+            } else {
+                true
+            }
+        }
+        KeyCode::Char('t') if ctrl => {
+            *theme = if theme.is_dark() {
+                tui::theme()
+            } else {
+                tui::dark_theme()
+            };
+            state.status = if theme.is_dark() {
+                "theme: dark".to_string()
+            } else {
+                "theme: light".to_string()
+            };
+            false
+        }
+        KeyCode::Char('l') if ctrl => {
+            state.reset_log();
+            state.status = "log cleared".to_string();
+            false
+        }
+        KeyCode::Char('u') if ctrl => {
+            state.input.clear();
+            state.status = "input cleared".to_string();
+            false
+        }
+        KeyCode::Char(c) => {
+            if state.input.chars().count() < MAX_INPUT_CHARS {
+                state.input.push(c);
+            }
+            false
+        }
+        KeyCode::Backspace => {
+            state.input.pop();
+            false
+        }
+        KeyCode::Enter => {
+            let prompt = state.input.clone();
+            if state.submit(&prompt, config, tx) {
+                state.input.clear();
+            }
+            false
+        }
+        KeyCode::Esc => !state.running,
+        _ => false,
     }
 }
 
@@ -94,137 +327,64 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
 
     let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<AppEvent>();
 
-    let mut log: Vec<String> = FAICODE_BANNER.iter().map(|s| s.to_string()).collect();
-    let mut input = String::new();
-    let mut status = "ready · Ctrl-T theme · Ctrl-C cancel/exit · Esc exit".to_string();
-    let mut running = false;
-    let mut run_token: Option<CancellationToken> = None;
-    let config = config.clone();
+    let mut state = UiState::new(config);
 
     if let Some(prompt) = initial_prompt {
-        if !prompt.trim().is_empty() {
-            submit_prompt(
-                &prompt,
-                &mut log,
-                &mut status,
-                &mut running,
-                &mut run_token,
-                &config,
-                &agent_tx,
-            );
-        }
+        state.submit(&prompt, config, &agent_tx);
     }
 
-    loop {
-        // События терминала.
-        match event_rx.recv().await {
-            Some(ev) => {
-                match ev {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                        match key.code {
-                            KeyCode::Char('c') if ctrl => {
-                                // Ctrl-C (R7): отмена токена + восстановление
-                                // терминала при выходе. В простое — выход.
-                                if let Some(token) = run_token.take() {
-                                    token.cancel();
-                                    running = false;
-                                    status = "cancelled".to_string();
-                                } else {
-                                    break;
-                                }
-                            }
-                            KeyCode::Char('t') if ctrl => {
-                                theme = if theme.is_dark() {
-                                    tui::theme()
-                                } else {
-                                    tui::dark_theme()
-                                };
-                                status = if theme.is_dark() {
-                                    "theme: dark".to_string()
-                                } else {
-                                    "theme: light".to_string()
-                                };
-                            }
-                            KeyCode::Char('l') if ctrl => {
-                                log.clear();
-                                status = "log cleared".to_string();
-                            }
-                            KeyCode::Char('u') if ctrl => {
-                                input.clear();
-                                status = "input cleared".to_string();
-                            }
-                            KeyCode::Char(c) => {
-                                if input.len() < 512 {
-                                    input.push(c);
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                input.pop();
-                            }
-                            KeyCode::Enter => {
-                                submit_prompt(
-                                    &input,
-                                    &mut log,
-                                    &mut status,
-                                    &mut running,
-                                    &mut run_token,
-                                    &config,
-                                    &agent_tx,
-                                );
-                                input.clear();
-                            }
-                            KeyCode::Esc => {
-                                if !running {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Event::Resize(..) => {}
-                    _ => {}
-                }
-            }
-            None => break, // канал событий закрыт — поток завершён
-        }
+    let mut ticker = tokio::time::interval(TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Завершение агентского запроса (может прийти вместе с событием).
-        while let Ok(done) = agent_rx.try_recv() {
-            match done {
-                AppEvent::AgentDone(Ok(text)) => {
-                    for line in text.lines() {
-                        log.push(format!("◯ {}", line));
+    loop {
+        let mut redraw = false;
+        tokio::select! {
+            maybe_event = event_rx.recv() => {
+                match maybe_event {
+                    Some(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                        if handle_key(&key, &mut state, &mut theme, config, &agent_tx) {
+                            break;
+                        }
+                        redraw = true;
                     }
-                    if text.lines().count() == 0 {
-                        log.push("◯ ".to_string());
-                    }
-                    status = "done".to_string();
-                    running = false;
-                    run_token = None;
-                }
-                AppEvent::AgentDone(Err(msg)) => {
-                    log.push(format!("✖ {}", msg));
-                    status = "error".to_string();
-                    running = false;
-                    run_token = None;
+                    Some(_) => redraw = true, // resize/прочие события — перерисовать
+                    None => break,            // поток событий завершился
                 }
             }
+            Some(done) = agent_rx.recv() => {
+                match done {
+                    AppEvent::AgentDone { id, result } => state.finish(id, result),
+                }
+                redraw = true;
+            }
+            _ = ticker.tick() => {
+                // Тик нужен только для спиннера/таймера в работе.
+                if state.running {
+                    state.spinner = state.spinner.wrapping_add(1);
+                    redraw = true;
+                }
+            }
+        }
+        if !redraw {
+            continue;
         }
 
         let size = terminal_guard.size();
-        if size.width < 3 || size.height < 3 {
+        if size.width < tui::MIN_TERMINAL_WIDTH || size.height < tui::MIN_TERMINAL_HEIGHT {
             break;
         }
         let zones = tui::layout(size);
+        let status_line = state.status_line();
         if rat_terminal
             .draw(|frame| {
-                let status_line = if running {
-                    format!("{} ⏳ {}", status, "request to model…")
-                } else {
-                    status.clone()
-                };
-                tui::draw(frame, &zones, &theme, &log, &input, &status_line);
+                tui::draw(
+                    frame,
+                    &zones,
+                    &theme,
+                    &state.log,
+                    &state.input,
+                    &status_line,
+                );
             })
             .is_err()
         {
@@ -236,36 +396,6 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
     Ok(())
 }
 
-/// Отправить запрос в агентский таск (R2/R3/R5 на R1 с R6 и песочницей R4).
-/// Свежий CancellationToken на каждый запрос: Ctrl-C отменяет именно текущий
-/// прогон; после отмены следующий ввод работает с новым токеном.
-fn submit_prompt(
-    prompt: &str,
-    log: &mut Vec<String>,
-    status: &mut String,
-    running: &mut bool,
-    run_token: &mut Option<CancellationToken>,
-    config: &Config,
-    agent_tx: &UnboundedSender<AppEvent>,
-) {
-    let prompt = prompt.trim();
-    if prompt.is_empty() || *running {
-        return;
-    }
-    log.push(format!("▸ {}", prompt));
-    *status = "request to model…".to_string();
-    *running = true;
-    let token = CancellationToken::new();
-    *run_token = Some(token.clone());
-    let config = config.clone();
-    let prompt = prompt.to_string();
-    let tx = agent_tx.clone();
-    tokio::spawn(async move {
-        let result = run_agent_request(&config, &prompt, &token).await;
-        let _ = tx.send(AppEvent::AgentDone(result));
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,7 +403,13 @@ mod tests {
     #[test]
     fn app_event_is_send() {
         fn _assert_send<T: Send>(_: &T) {}
-        let ev = AppEvent::AgentDone(Ok("ok".to_string()));
+        let ev = AppEvent::AgentDone {
+            id: 0,
+            result: Ok(ConversationDone {
+                text: "ok".to_string(),
+                history: Vec::new(),
+            }),
+        };
         _assert_send(&ev);
     }
 
@@ -282,7 +418,77 @@ mod tests {
         let cfg = Config::default();
         let token = CancellationToken::new();
         token.cancel();
-        let err = run_agent_request(&cfg, "hi", &token).await.unwrap_err();
+        let err = run_agent_request(&cfg, "hi", Vec::new(), &token)
+            .await
+            .unwrap_err();
         assert_eq!(err, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn stale_and_cancelled_results_do_not_enter_the_log() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(state.submit("hello", &cfg, &tx));
+        let old_id = state.active_run.expect("active run");
+        state.cancel();
+        let before = state.log.len();
+
+        state.finish(
+            old_id,
+            Ok(ConversationDone {
+                text: "late".to_string(),
+                history: vec![Message {
+                    role: "user".to_string(),
+                    content: "hello".to_string(),
+                }],
+            }),
+        );
+        assert_eq!(state.log.len(), before, "stale result must be ignored");
+        assert!(!state.running);
+
+        // Новый запрос получает новый id, старый результат всё ещё чужой.
+        assert!(state.submit("again", &cfg, &tx));
+        let new_id = state.active_run.expect("new active run");
+        assert_ne!(old_id, new_id);
+        state.finish(old_id, Err("cancelled".to_string()));
+        assert!(state.running, "old id must not finish the new run");
+        state.finish(new_id, Err("boom".to_string()));
+        assert!(!state.running);
+        assert!(state.log.iter().any(|l| l.contains("boom")));
+    }
+
+    #[test]
+    fn input_is_limited_by_chars_not_bytes() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        for _ in 0..(MAX_INPUT_CHARS + 10) {
+            handle_key(
+                &KeyEvent::new(KeyCode::Char('я'), KeyModifiers::NONE),
+                &mut state,
+                &mut tui::theme(),
+                &cfg,
+                &tx,
+            );
+        }
+        assert_eq!(state.input.chars().count(), MAX_INPUT_CHARS);
+    }
+
+    #[test]
+    fn ctrl_l_restores_banner() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        state.log.push("noise".to_string());
+        assert!(!handle_key(
+            &KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut tui::theme(),
+            &cfg,
+            &tx,
+        ));
+        assert_eq!(state.log.len(), FAICODE_BANNER.len());
+        assert!(!state.log.iter().any(|l| l == "noise"));
     }
 }
