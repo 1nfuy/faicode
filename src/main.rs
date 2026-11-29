@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use faicode::config::CliOverrides;
+use faicode::theme::{normalize_theme_name, THEME_NAMES};
 use faicode::{format_headless_error, run_app, run_headless, HeadlessOutput};
 use tokio_util::sync::CancellationToken;
 
@@ -27,7 +28,7 @@ const BIN_NAME: &str = "faicode";
 /// Разобранные аргументы CLI.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct CliArgs {
-    /// Headless-режим (R8): флаг (режим по умолчанию для bin-флоу).
+    /// Headless-режим (R8). TUI — режим по умолчанию; этот флаг его выключает.
     headless: bool,
     /// `--tui` — явный флаг TUI-режима (без эффекта, TUI и так по умолчанию).
     tui: bool,
@@ -53,7 +54,8 @@ struct CliArgs {
     timeout_secs: Option<u64>,
     /// Запас обновления токена, сек (R1).
     leeway_secs: Option<u64>,
-    /// Тема TUI: `light`/`dark`.
+    /// Тема TUI: каноническое имя (`fai`, `violet`, `paper`, `fai-dark`,
+    /// `midnight`, `nord`) или алиас (`light`/`dark`/...).
     theme: Option<String>,
     /// Запрошена справка (R8: текст в stdout, код 0 — успех, не прогон).
     help: bool,
@@ -154,7 +156,16 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
                     format!("{BIN_NAME}: --leeway требует целое число секунд, получено {raw}")
                 })?);
             }
-            "--theme" => args.theme = Some(flag_value(&mut iter, "--theme")?),
+            "--theme" => {
+                let raw = flag_value(&mut iter, "--theme")?;
+                let name = normalize_theme_name(&raw).ok_or_else(|| {
+                    format!(
+                        "{BIN_NAME}: --theme должен быть одним из: {}",
+                        THEME_NAMES.join(", ")
+                    )
+                })?;
+                args.theme = Some(name.to_string());
+            }
             "--help" | "-h" => args.help = true,
             "--version" | "-V" => args.version = true,
             other => {
@@ -291,11 +302,12 @@ async fn main() {
              usage: faicode [--tui | --headless] [--prompt TEXT] [--workspace PATH]\n\
                             [--config PATH] [--client-id ID] [--client-secret SECRET]\n\
                             [--auth-endpoint URL] [--api-endpoint URL] [--model NAME]\n\
-                            [--temperature N] [--timeout SECS] [--leeway SECS] [--theme light|dark]\n\
+                            [--temperature N] [--timeout SECS] [--leeway SECS]\n\
+                            [--theme fai|violet|paper|fai-dark|midnight|nord]\n\
                             [--help] [--version]\n\
-             TUI by default; --headless prints one JSON line to stdout\n\
-             {{\"result\":\"...\"}} / {{\"error\":\"...\"}}; if both --tui and --headless\n\
-             are given, --tui wins.\n\
+             TUI by default; Ctrl-T cycles themes. --headless prints one JSON\n\
+             line to stdout {\"result\":\"...\"} / {\"error\":\"...\"}; if both\n\
+             --tui and --headless are given, --tui wins.\n\
              exit codes: 0 — success, 1 — error, 3 — cancelled\n",
             false,
         )
@@ -421,7 +433,11 @@ mod tests {
         assert_eq!(args.temperature, Some(0.5));
         assert_eq!(args.timeout_secs, Some(60));
         assert_eq!(args.leeway_secs, Some(90));
-        assert_eq!(args.theme, Some("dark".to_string()));
+        assert_eq!(args.theme, Some("fai-dark".to_string()));
+
+        let err = parse_tokens(&["--theme".to_string(), "solarized-neon".to_string()]).unwrap_err();
+        assert!(err.contains("--theme"), "unknown theme rejected: {err}");
+        assert!(err.contains("midnight"));
 
         let err = parse_tokens(&["--temperature".to_string(), "abc".to_string()]).unwrap_err();
         assert!(err.contains("--temperature требует число"));
@@ -606,6 +622,16 @@ mod tests {
             Some(0),
             "R8: --help -> код 0 (успех, не прогон), stdout:\n{}",
             String::from_utf8_lossy(&help.stdout)
+        );
+        // Справка — обычный текст, без экранированных фигурных скобок.
+        let help_text = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            help_text.contains("{\"result\":\"...\"}"),
+            "R8: --help показывает JSON-контракт как есть, stdout:\n{help_text}"
+        );
+        assert!(
+            !help_text.contains("{{"),
+            "R8: --help без удвоенных фигурных скобок, stdout:\n{help_text}"
         );
         let version = run_fai_bin(&["--version"], 90)
             .expect("R8: бинарник fai не собрался/не запустился/завис (лимит 90с)");

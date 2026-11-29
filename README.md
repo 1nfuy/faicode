@@ -1,220 +1,383 @@
-# 🤖 faicode
+# faicode
+
+**A coding agent in your terminal.** Rust TUI with three live zones, a real
+agent loop on top of **GigaChat** (OAuth + SSE streaming), workspace-guarded
+tools, and a scriptable headless mode.
 
 <p>
-  <!-- status -->
-  <a href="https://github.com/OWNER/REPO/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-cargo%20test-brightgreen?logo=githubactions&label=CI" alt="CI: cargo test"></a>
-  <img src="https://img.shields.io/badge/status-active-brightgreen" alt="status: active">
-  <!-- publishing (light up after push/publish) -->
-  <a href="https://crates.io/crates/faicode"><img src="https://img.shields.io/crates/v/faicode" alt="crates.io version"></a>
-  <a href="https://docs.rs/faicode"><img src="https://img.shields.io/docsrs/faicode" alt="docs.rs"></a>
-  <!-- stack and contract -->
-  <img src="https://img.shields.io/badge/rust-2021-orange?logo=rust" alt="Rust 2021">
-  <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT">
-  <img src="https://img.shields.io/badge/tests-89%20passed-brightgreen" alt="tests: 89 passed">
-  <img src="https://img.shields.io/badge/stdout-JSON%200%2F1%2F3-blueviolet" alt="stdout: one JSON line, exit 0/1/3">
-  <img src="https://img.shields.io/badge/async-tokio-blue" alt="async: tokio">
-  <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-informational" alt="platform: windows | linux | macos">
+  <img src="https://img.shields.io/badge/tests-96%20passing-brightgreen" alt="tests: 96 passing">
+  <img src="https://img.shields.io/badge/rust-edition%202021-orange?logo=rust" alt="Rust 2021">
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational" alt="platforms: Windows, Linux, macOS">
+  <img src="https://img.shields.io/badge/stdout-one%20JSON%20line-6f42c1" alt="stdout: one JSON line">
+  <img src="https://img.shields.io/badge/async-tokio-0aa1dd" alt="async: tokio">
 </p>
 
-🇷🇺 Russian version: [README.ru.md](README.ru.md).
+🇷🇺 Русская версия: [README.ru.md](README.ru.md).
 
-> **TUI agent in Rust**: three zones (log / input / status) with Rounded borders
-> and colors from the FAI palette. Every zone's background is filled with
-> `theme.bg`, so text is readable on both palettes and the prompt you type is
-> visible right away in the "input" zone. The input goes into a live agent loop
-> "model → tool call → result → continuation" on top of the **GigaChat**
-> provider (OAuth + real SSE streaming, including streaming `function_call`
-> assembly); read/write/list/bash tools are locked inside the workspace
-> sandbox; the dialog keeps its history between prompts (bounded, whole turns
-> only), and Ctrl-C cancels the request and restores the terminal. The UI stays
-> responsive while the model thinks (`tokio::select!` over keys, agent
-> completion and a spinner tick). Speed is async Rust (tokio): not a single
-> blocking IO in the async paths.
->
-> The headless mode (`--headless`) is still there: one JSON line on stdout and
-> exit codes 0 / 1 / 3. One crate, no workspace. Binary — `faicode`.
-
----
-
-## ✨ Features
-
-| # | Requirement | Implementation |
-|---|---|---|
-| R1 | GigaChat OAuth token and SSE text stream by chunks | [`src/provider.rs`](src/provider.rs) (`ensure_token`, `stream_text`, `Model::step` with function calling) |
-| R2 | Loop "tool call → result → continuation" | [`src/agent.rs`](src/agent.rs) (`Agent::run_conversation`), live in the TUI [`src/app.rs`](src/app.rs) with dialog history [`src/session.rs`](src/session.rs) |
-| R3 | Broken JSON in tool arguments → retry with error text, max 3, no panic | [`src/agent.rs`](src/agent.rs) (`MAX_ARGUMENT_RETRIES`) |
-| R4 | Path outside workspace or symlink pointing out → refusal | [`src/tools.rs`](src/tools.rs) (`check_path`, `resolve_within`, async `resolve_within_async`) |
-| R5 | 40-step limit → clean exit, no hang | [`src/agent.rs`](src/agent.rs) (`MAX_AGENT_STEPS`) |
-| R6 | Tools read, write, list, bash | [`src/tools.rs`](src/tools.rs) |
-| R7 | TUI: three zones, Rounded borders, colors from theme, Ctrl-C restores terminal | [`src/tui.rs`](src/tui.rs) + [`src/theme.rs`](src/theme.rs) |
-| R8 | Headless mode, JSON on stdout, codes 0 / 1 / 3 | [`src/headless.rs`](src/headless.rs), [`src/main.rs`](src/main.rs) |
-
-Principles (`AGENTS.md`): no `unwrap`/`expect` outside tests, no blocking IO in
-async (only `tokio::fs` / `tokio::process` / `tokio::io`), colors only in
-`src/theme.rs`, cancellation via `CancellationToken`. If a requirement is
-unclear — stop and ask, don't guess. Zone and text backgrounds are filled with
-`theme.bg` in [`src/tui.rs`](src/tui.rs) (`draw`) so no cell stays
-"terminal-black" (dark text on a black background is unreadable).
-
-## 🚀 Quick start
-
-```sh
-cargo build              # debug: target/debug/faicode
-cargo build --release    # optimized: target/release/faicode
-cargo test               # 89 tests: unit + acceptance tests on the binary
+```
+┌─ log ────────────────────────────────────────┐
+│ ▸ list the files in src                      │
+│ ◯ src/main.rs — CLI entry point              │
+│ ◯ src/agent.rs — tool loop                   │
+│ ◯ src/tools.rs — sandboxed tools             │
+├─ status ─────────────────────────────────────┤
+│ ⠹ GigaChat-Pro · working · 2s                │
+├─ input ──────────────────────────────────────┤
+│ add a bash cancellation test                 │
+└──────────────────────────────────────────────┘
 ```
 
-How else you can build — see [Build](#build).
+Type a prompt in the bottom zone; watch the model call tools and answer in the
+log zone while the status zone shows the spinner and elapsed time. The dialog
+keeps its history between prompts. Ctrl-C cancels the request; the terminal is
+always restored.
 
-### TUI (default mode)
+The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
+`3`, prompts from `--prompt`, a positional argument, or stdin.
+
+## Contents
+
+- [What you get](#what-you-get)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [TUI mode](#tui-mode)
+- [Headless mode](#headless-mode)
+- [Configuration](#configuration)
+- [How it works](#how-it-works)
+- [Sandboxing and safety](#sandboxing-and-safety)
+- [Spec coverage](#spec-coverage)
+- [Code map](#code-map)
+- [Development](#development)
+- [CI and publishing](#ci-and-publishing)
+- [License](#license)
+
+## What you get
+
+- **Live agent loop** — the model can call `read`, `write`, `list` and `bash`,
+  see the results, and continue until the task is done (max 40 steps).
+- **Real streaming** — GigaChat is consumed as SSE chunks, including
+  incrementally assembled `function_call` arguments. Text appears as it arrives.
+- **Three-zone TUI** — log, status and input with Rounded borders; six palettes
+  (FAI MSU light/dark, lavender, warm paper, midnight, Nord) live only in
+  `src/theme.rs`, and Ctrl-T cycles them.
+- **Grounded tools** — every path tool resolves inside the workspace and
+  refuses `..` escapes and symlinks pointing out; shell output is capped at
+  64 KiB.
+- **Cancellation everywhere** — Ctrl-C cancels the running model request or
+  tool (`CancellationToken`; a spawned bash child is killed, not orphaned).
+- **Headless contract** — exactly one JSON line on stdout, diagnostics on
+  stderr, exit codes `0` / `1` / `3`. Easy to pipe into `jq`, CI, or another
+  agent.
+- **Async all the way down** — tokio for HTTP, files, processes, stdin and
+  signals; no blocking IO in async paths.
+- **Offline test suite** — 96 tests, including acceptance tests that run the
+  actual binary; no network or credentials required.
+
+## Requirements
+
+- A recent stable Rust toolchain (edition 2021). No system OpenSSL: TLS is
+  `rustls`.
+- GigaChat API credentials: `client_id` and `client_secret`.
+- A terminal at least **12×10**; 80×24 or larger is comfortable.
+
+## Install
 
 ```sh
-faicode                       # start the TUI, type the prompt in the bottom zone
-faicode "hi"                  # positional argument — auto-submit on start
-faicode --prompt "hi"         # same via flag
-FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... faicode   # provider configured from env
+# from this directory
+cargo install --path .
+
+# or just build and run in place
+cargo build --release
+./target/release/faicode --version
 ```
 
-Zones (R7): **log** (all available space at the top; the multi-line ASCII banner
-"faicode" on start; long lines wrap and the view auto-scrolls to the newest
-message), **status** (line above the input; model, workspace, spinner and
-elapsed seconds while a request is in flight), **input** (last line — the text
-you type is visible immediately, accent color on the theme background). The
-model's answer is appended to the log with `◯ `, the request with `▸ `, errors
-with `✖ `. The dialog is multi-turn: previous questions and answers are sent
-with the next request (history is bounded and always starts at a `user`
-message).
+The binary is named `faicode`. On Windows the built file is
+`target\release\faicode.exe`.
+
+## Quick start
+
+```sh
+export FAI_CLIENT_ID="<your client id>"
+export FAI_CLIENT_SECRET="<your client secret>"
+
+faicode                                   # TUI
+faicode "explain the agent loop"          # positional prompt, auto-submitted
+faicode --headless "list the files in src"   # one JSON line, then exit
+```
+
+Windows PowerShell:
+
+```powershell
+$env:FAI_CLIENT_ID = "<your client id>"
+$env:FAI_CLIENT_SECRET = "<your client secret>"
+faicode
+```
+
+Credentials can also live in a config file — see
+[Configuration](#configuration). Without them the provider fails honestly with
+`{"error":"..."}` and exit code `1` (no panic, no hang).
+
+## TUI mode
+
+TUI is the default. If both `--tui` and `--headless` are given, `--tui` wins.
+
+```sh
+faicode
+faicode "review src/tools.rs"
+faicode --prompt "write a test for resolve_within" --workspace ./project
+faicode --model GigaChat --theme midnight
+```
+
+Zones:
+
+| Zone | What it shows |
+|---|---|
+| **log** | ASCII banner on start, `▸` requests, `◯` model answers, `✖` errors; long lines wrap and the view follows the newest line |
+| **status** | idle: `ready · model · workspace · Ctrl-T theme · Ctrl-L clear · Esc exit`; running: spinner, current phase and elapsed seconds |
+| **input** | the prompt you are typing (512 characters max), cursor placed where you type |
 
 Keys:
 
 | Key | Action |
 |---|---|
-| printable characters | type into the bottom zone (512-char limit) |
-| Backspace | delete a character |
-| Enter | send the request to the agent loop (R2/R3/R5 on R1 with R6 and the R4 sandbox) |
-| Esc | quit (restores the terminal) |
-| Ctrl-C | cancel the current request (terminal stays); when idle — quit with terminal restored (R7) |
-| Ctrl-T | toggle light/dark theme (hex values only from `src/theme.rs`) |
+| printable characters | insert into the input zone |
+| Backspace | delete the last character |
+| Enter | send the prompt to the agent loop |
+| Esc | quit when idle (ignored while a request is running) |
+| Ctrl-C | cancel the running request; quit when idle — the terminal is restored in both cases |
+| Ctrl-T | cycle through all six themes |
 | Ctrl-L | clear the log (the banner comes back) |
 | Ctrl-U | clear the input |
 
-### Headless (`--headless`, R8)
+Each prompt and answer is appended to a bounded dialog history (64 messages,
+whole turns only), so follow-up questions keep context without growing forever.
+
+## Headless mode
 
 ```sh
-faicode --headless --prompt "say hi" --workspace .
-echo "say hi" | faicode --headless
-faicode --headless "say hi"
-faicode --headless --help        # code 0, text on stdout
+faicode --headless --prompt "say hi"
+faicode --headless "say hi"                 # positional prompt
+echo "say hi" | faicode --headless          # prompt from stdin
+faicode --headless --help                   # text on stdout, exit 0
 faicode --headless --version
 ```
 
-stdout of a headless run is exactly one JSON line:
+A headless run writes **exactly one JSON line** to stdout:
 
 ```json
-{"result":"..."}   # success  -> code 0
-{"error":"..."}    # error    -> code 1
-{"error":"cancelled"} # cancelled -> code 3
+{"result":"..."}
+{"error":"..."}
 ```
 
-## 🔨 Build
+The informational flags `--help` and `--version` are the exception: they print
+plain text to stdout and exit `0` without running the agent.
 
-Debug is not the only option — the project is a plain single-crate Rust package,
-so every standard cargo build works:
+| Exit code | Meaning |
+|---|---|
+| `0` | success (`{"result":...}`) |
+| `1` | error, including invalid CLI arguments and missing credentials |
+| `3` | cancelled (Ctrl-C while the request is running) |
 
-| What | Command | Result |
-|---|---|---|
-| debug build | `cargo build` | `target/debug/faicode` (default) |
-| release build | `cargo build --release` | `target/release/faicode` — optimized, for distribution |
-| all targets | `cargo build --all-targets` | binary + lib + test/CI artifacts in one pass (mirrors CI) |
-| run without installing | `cargo run` / `cargo run --release` | runs the debug/release build straight from the workspace |
-| run with flags | `cargo run -- --headless --prompt hi` | everything after `--` goes to `faicode`'s CLI |
-| install locally | `cargo install --path .` | places `faicode` in `~/.cargo/bin` (add it to PATH) |
-| install published | `cargo install faicode` | works after `cargo publish` to crates.io |
-| tests | `cargo test` | 89 tests (unit + binary acceptance tests) |
-| format check | `cargo fmt --check` | what CI runs |
-
-Cross-compilation works like for any Rust binary — pick the target and build:
+Diagnostics (if any) go to stderr, never mixing with the JSON. Example:
 
 ```sh
-rustup target add x86_64-unknown-linux-gnu      # Linux (example)
-rustup target add x86_64-pc-windows-msvc        # Windows (example)
-rustup target add aarch64-apple-darwin          # macOS (example)
-cargo build --release --target x86_64-unknown-linux-gnu
-cargo build --release --target x86_64-pc-windows-msvc
-cargo build --release --target aarch64-apple-darwin
+faicode --headless --prompt "summarize README.md" | jq -r '.result // .error'
 ```
 
-`theme.rs` holds the only color values (light default + dark) — the TUI zones
-fill `theme.bg` so contrast does not depend on the terminal's own background.
+## Configuration
 
-## ⚙️ Settings (provider and more): what each environment variable controls
+Priority: **CLI flags > environment (`FAI_*`) > config file > defaults.**
 
-Priority: **CLI flags > env (`FAI_*`) > config file > defaults.**
-
-| Environment variable | CLI flag | File key | What it controls | Default |
+| Environment variable | CLI flag | File key | Default | Purpose |
 |---|---|---|---|---|
-| `FAI_CLIENT_ID` | `--client-id ID` | `client_id` | OAuth `client_id` for GigaChat: the application id the token exchange is signed with (R1). Without it the provider fails honestly with `{"error":"oauth: ..."}` exit code 1 | — |
-| `FAI_CLIENT_SECRET` | `--client-secret SECRET` | `client_secret` | OAuth `client_secret` for GigaChat: the application secret paired with client_id for Basic-auth in the token exchange (R1) | — |
-| `FAI_AUTH_ENDPOINT` | `--auth-endpoint URL` | `auth_endpoint` | URL of the OAuth endpoint the POST with scope goes to in order to obtain `access_token` (R1) | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` |
-| `FAI_API_ENDPOINT` | `--api-endpoint URL` | `api_endpoint` | URL of the SSE `chat/completions` endpoint the text chunks are streamed from (R1) | `https://gigachat.devices.sberbank.ru/api/v1/chat/completions` |
-| `FAI_MODEL` | `--model NAME` | `model` | The model name in the `chat/completions` request body (R1) | `GigaChat-Pro` |
-| `FAI_TEMPERATURE` | `--temperature N` | `temperature` | `temperature` in the request body (R1): 0.0–2.0, generation creativity | `0.7` |
-| `FAI_TIMEOUT_SECS` | `--timeout SECS` | `timeout_secs` | Timeout of a single reqwest network request (R1/R8): tears a stuck connection down with a clean `Err`, not a hang | `120` |
-| `FAI_LEEWAY_SECS` | `--leeway SECS` | `leeway_secs` | How many seconds before token expiry `ensure_token` refreshes the token early (R1) | `120` |
-| `FAI_WORKSPACE` | `--workspace PATH` | `workspace` | Root of the tools sandbox (R4): read/write/list/bash work only inside; a path outside or a symlink pointing out → refusal | current directory |
-| `FAI_THEME` | `--theme light\|dark` | `theme` | TUI theme (R7): the hex palette values live only in `src/theme.rs`, this only selects light/dark | `light` |
-| `FAI_CONFIG` | `--config PATH` | — | Explicit path to the settings config file (skips the `./fai.conf` / `~/.fai/config` search) | — |
+| `FAI_CLIENT_ID` | `--client-id ID` | `client_id` | — | OAuth application id for GigaChat |
+| `FAI_CLIENT_SECRET` | `--client-secret SECRET` | `client_secret` | — | OAuth application secret (Basic auth in the token exchange) |
+| `FAI_AUTH_ENDPOINT` | `--auth-endpoint URL` | `auth_endpoint` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
+| `FAI_API_ENDPOINT` | `--api-endpoint URL` | `api_endpoint` | `https://gigachat.devices.sberbank.ru/api/v1/chat/completions` | SSE `chat/completions` endpoint |
+| `FAI_MODEL` | `--model NAME` | `model` | `GigaChat-Pro` | Model name in the request body |
+| `FAI_TEMPERATURE` | `--temperature N` | `temperature` | `0.7` | Generation temperature, `0.0`–`2.0` |
+| `FAI_TIMEOUT_SECS` | `--timeout SECS` | `timeout_secs` | `120` | Per-request network timeout; must be greater than zero |
+| `FAI_LEEWAY_SECS` | `--leeway SECS` | `leeway_secs` | `120` | Refresh the token this many seconds before expiry |
+| `FAI_WORKSPACE` | `--workspace PATH` | `workspace` | current directory | Root of the tools sandbox |
+| `FAI_THEME` | `--theme NAME` | `theme` | `fai` | TUI palette: `fai`, `violet`, `paper`, `fai-dark`, `midnight`, `nord` (aliases: `light`, `dark`, `lavender`) |
+| `FAI_CONFIG` | `--config PATH` | — | — | Explicit config file, skips the default search |
 
-File format (`fai.conf` next to the launch, `~/.fai/config`, or `--config PATH`):
-`key = value` lines, `#`/`;` comments, values may be quoted; unknown keys and
-bad numbers are silently ignored (valid ones apply). Without `client_id` /
-`client_secret` the provider fails honestly with `{"error":"oauth: ..."}` exit
-code 1 — no panic, no hang (the reqwest timeout tears down a stuck network
-step; the R5 limit tears down a looping model).
+Config file lookup: `--config PATH`, then `$FAI_CONFIG`, then `./fai.conf`,
+then `$HOME/.fai/config` (`%USERPROFILE%\.fai\config` on Windows).
 
-## 🗺️ Code map
+Format: `key = value` lines; `#` and `;` start comments; values may be quoted.
+
+```ini
+client_id = "..."
+client_secret = "..."
+model = GigaChat-Pro
+temperature = 0.7
+timeout_secs = 120
+workspace = .
+theme = midnight
+```
+
+### Themes
+
+Every color value lives in [`src/theme.rs`](src/theme.rs); the rest of the code
+only refers to semantic roles. Ctrl-T cycles the same list at runtime, and the
+status zone shows the active palette.
+
+| Theme | Tone | Inspiration |
+|---|---|---|
+| `fai` (default) | light | FAI MSU interface palette from [ai.msu.ru](https://ai.msu.ru) |
+| `violet` | light | site surface, sky and lavender tokens with violet accents |
+| `paper` | light | warm paper background with FAI blue |
+| `fai-dark` | dark | FAI MSU deep navy |
+| `midnight` | dark | near-black variant of the site's violet gradient |
+| `nord` | dark | neutral [Nord](https://www.nordtheme.com) palette |
+
+Select a theme with `--theme NAME`, `FAI_THEME=NAME`, or `theme = NAME`.
+Aliases `light`, `dark` and `lavender` map to `fai`, `fai-dark` and `violet`.
+An unknown value in the config file or environment is ignored; an unknown
+`--theme` is a CLI error.
+
+Invalid file values (unknown keys, unparsable numbers, temperature outside
+`0..=2`, zero timeout) are ignored, so the rest of the file still applies.
+Invalid **numeric CLI** values (`--temperature`, `--timeout`) are hard errors:
+the program prints a JSON error line and exits with code `1`.
+
+## How it works
+
+```
+prompt
+  │
+  ▼
+model step on GigaChat ── OAuth token (cached) + SSE stream
+  │
+  ├─ text ───────────────────────────────▶ answer, done
+  │
+  └─ function calls
+        │
+        ├─ read / write / list / bash  (workspace guard)
+        ├─ broken JSON arguments? retry with the error text, max 3
+        ▼
+     tool results ──▶ next model step (max 40 steps)
+```
+
+- **OAuth (R1):** Basic auth with `client_id:client_secret`, a UUID `RqUID`,
+  `scope=GIGACHAT_API_PERS`; the token is cached until `expires_at` (milliseconds)
+  minus the configurable leeway.
+- **Streaming (R1):** SSE `data:` chunks are decoded incrementally; `[DONE]`
+  ends the stream. Function-call name and argument deltas are accumulated into
+  a complete tool call.
+- **Tool loop (R2/R3/R5):** the agent appends assistant/tool messages and keeps
+  going until the model returns plain text or the 40-step limit is reached.
+  Broken tool arguments are fed back as an error result, up to 3 attempts.
+- **Cancellation:** every await point that can be long-running is selected
+  against `CancellationToken`, including a bash child, so Ctrl-C returns
+  promptly instead of waiting for the network or the shell.
+
+## Sandboxing and safety
+
+- `read`, `write` and `list` resolve paths with lexical normalization plus
+  canonicalization of the deepest existing prefix. `..` escapes, absolute paths
+  outside the workspace and symlinks pointing out are refused with a clear
+  error, not a panic.
+- `list` returns JSON-safe entries (`{"name":..., "type":"dir"|"file"|"symlink"}`).
+- `bash` starts in the workspace, receives no stdin, and its child is killed on
+  cancellation. Its output is capped at 64 KiB with a truncation marker.
+- **`bash` is a real shell, not an OS-level sandbox.** It can still address
+  absolute paths; the path guard applies to the dedicated file tools. Run
+  `faicode` in a container or VM if you need hard isolation from untrusted
+  commands.
+- Network calls have a timeout, and a stuck provider cannot hang the TUI.
+- No `unwrap`/`expect` outside tests; async paths use `tokio::fs`,
+  `tokio::io`, `tokio::process`, `tokio::signal`.
+- Colors are centralized in `src/theme.rs`; the TUI fills each zone with
+  `theme.bg`, so text stays readable on light and dark terminals.
+
+## Spec coverage
+
+| # | Requirement | Where |
+|---|---|---|
+| R1 | GigaChat OAuth and SSE streaming by chunks | `src/provider.rs` |
+| R2 | Loop “tool call → result → continuation” | `src/agent.rs`, `src/app.rs`, `src/session.rs` |
+| R3 | Broken JSON arguments → retry with error text, max 3, no panic | `src/agent.rs` |
+| R4 | Path outside the workspace or escaping symlink → refusal | `src/tools.rs` |
+| R5 | 40-step limit → clean exit, no hang | `src/agent.rs` |
+| R6 | Tools `read`, `write`, `list`, `bash` | `src/tools.rs` |
+| R7 | Three zones, Rounded borders, theme colors, Ctrl-C restores the terminal | `src/tui.rs`, `src/theme.rs`, `src/app.rs` |
+| R8 | Headless mode, one JSON line on stdout, exit codes 0 / 1 / 3 | `src/headless.rs`, `src/main.rs` |
+
+## Code map
 
 ```
 src/
-  main.rs     CLI: TUI by default / --headless; codes 0/1/3; help & version; --bin faicode
-  lib.rs      public crate types (module re-exports)
-  app.rs      TUI loop (R7 + live agent): select! over keys/agent/spinner, input,
-              drawing, Ctrl-C/T/L/U, ASCII banner, stale-result protection
-  agent.rs    R2/R3/R5 loop: Model/Tool traits, multi-turn history, cancellation,
-              MAX_AGENT_STEPS=40, retries=3
-  provider.rs GigaChat (R1): OAuth exchange + true SSE streaming (Bearer auth),
-              streaming function_call assembly -> StepResponse::ToolCalls
-  tools.rs    read/write/list/bash (R6), workspace sandbox (R4), async path
-              resolution, symlink refusal, shell cancellation, 64 KiB output cap
-  tui.rs      TUI primitives (R7): 3 zones, Rounded borders, theme.bg fill, wrap,
-              autoscroll, cursor, Ctrl-C
-  theme.rs    🎨 FAI palette (MSU FII): light default + dark — colors live here only
-  config.rs   settings: CLI/env/file/defaults (R1/R8), FAI_CONFIG, validation
-  session.rs  bounded multi-turn dialog history + cancellation token helper
+  main.rs     CLI and process entry: TUI by default, --headless contract,
+              exit codes 0/1/3, help/version
+  lib.rs      public crate surface (module re-exports)
+  app.rs      live TUI loop: select! over keys, agent completion and spinner;
+              dialog history, stale-result guard, Ctrl-C/T/L/U
+  agent.rs    R2/R3/R5: model/tool traits, multi-turn loop, 40 steps, 3 retries
+  provider.rs R1: GigaChat OAuth, SSE text streaming, function-call assembly
+  tools.rs    R4/R6: read/write/list/bash, async path resolution, output cap
+  tui.rs      R7 primitives: three zones, Rounded borders, wrap, autoscroll,
+              cursor, background fill, terminal restore
+  headless.rs R8: one JSON line, exit-code mapping, cancellation
+  config.rs   CLI/env/file/defaults, validation, config-file discovery
+  session.rs  bounded dialog history and cancellation-token helper
+  theme.rs    🎨 six palettes (FAI MSU light/dark, violet, paper, midnight,
+              Nord) — the only color values in the crate
 ```
 
-## 🧪 Tests
+## Development
 
-Acceptance tests live next to the code (`#[cfg(test)]` in `src/*`, binary tests
-in [`src/main.rs`](src/main.rs)) — one per R1–R8:
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets          # 96 tests: 87 unit + 9 binary acceptance
+cargo build --release
+```
 
-- 🧪 mock provider and SSE fixtures: Bearer auth, normal answer, broken JSON, stream cut, token cancellation before/during network, millisecond `expires_at` caching, function-call assembly
-- 📁 R4 sandbox: `..` escape, absolute paths, symlinks pointing out, refusal without panic (also through the async resolver)
-- 🔁 R3: broken arguments → error text in the result, retry ≤ 3, no panic
-- 🧮 R5/R2: looping model → exit by step limit with code 1; cancellation interrupts a model step that ignores the token; multi-turn history is appended correctly
-- 🧰 R6: write/list round-trip, JSON-escaped names, shell cancellation actually kills the child, output cap marker
-- 🖥️ R7: three zones, Rounded glyphs, colors from theme, background fill, autoscroll, cursor clamping, Ctrl-C restores the terminal
-- 🧾 R8: `cargo test` itself builds the current `target/debug/faicode` and runs it without network/secrets: empty client_id → code 1 with one JSON line, broken flag → code 1, `--help`/`--version` → code 0; headless with an empty prompt → code 1
-- ⚙️ config: defaults, file parsing (comments, quotes, bad numbers ignored), CLI beats env/file, `FAI_CONFIG`, NaN temperature / zero timeout rejected, workspace empty until `load`
-- 🧠 session: bounded history trimming keeps whole turns; TUI ignores stale results from cancelled runs
+The suite is offline: provider tests use a local mock HTTP server and SSE
+fixtures, while the binary tests build the current `faicode` and check the
+headless contract with empty credentials (fast `{"error":...}`, exit `1`).
 
-## 📦 Publishing
+Common build commands:
 
-After `git push` to GitHub the dynamic badges light up on their own:
+| Goal | Command | Result |
+|---|---|---|
+| debug build | `cargo build` | `target/debug/faicode` |
+| optimized build | `cargo build --release` | `target/release/faicode` |
+| everything (CI) | `cargo build --all-targets` | binary, lib and test artifacts |
+| run in place | `cargo run -- --headless "hi"` | runs the debug build with CLI flags |
+| install | `cargo install --path .` | `faicode` in `~/.cargo/bin` |
 
-- **CI** — [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `cargo fmt --check` + `cargo build --all-targets` + `cargo test` on Ubuntu and Windows. The CI badge in the header points at `OWNER/REPO` — after the push replace it with your path (the static "cargo test" picture already shows 89 passed, so the README isn't broken before that either).
-- **crates.io / docs.rs** — light up after `cargo publish` (the badges are already canonical).
+Cross-compilation works as usual (rustls means no OpenSSL toolchain to fight):
 
-## 📄 License
+```sh
+rustup target add x86_64-unknown-linux-gnu
+cargo build --release --target x86_64-unknown-linux-gnu
+```
+
+Project principles (`AGENTS.md`): one requirement at a time, `cargo test` green
+is “done”, no `unwrap`/`expect` outside tests, no blocking IO in async, colors
+only in `src/theme.rs`, cancellation through `CancellationToken`.
+
+## CI and publishing
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo fmt --check`,
+`cargo build --all-targets` and `cargo test` on Ubuntu and Windows for pushes
+and pull requests.
+
+The header badges are static so they never render broken. After pushing to
+GitHub, replace the test badge with the live Actions badge for your repository:
+
+```markdown
+[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+```
+
+After `cargo publish`, add the canonical crates.io and docs.rs badges to the
+header.
+
+## License
 
 MIT — see [LICENSE](LICENSE).

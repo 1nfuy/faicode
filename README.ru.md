@@ -12,15 +12,17 @@
   <!-- стек и контракт -->
   <img src="https://img.shields.io/badge/rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="license MIT">
-  <img src="https://img.shields.io/badge/tests-89%20passed-brightgreen" alt="tests: 89 passed">
+  <img src="https://img.shields.io/badge/tests-96%20passed-brightgreen" alt="tests: 96 passed">
   <img src="https://img.shields.io/badge/stdout-JSON%200%2F1%2F3-blueviolet" alt="stdout: one JSON line, exit 0/1/3">
   <img src="https://img.shields.io/badge/async-tokio-blue" alt="async: tokio">
   <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-informational" alt="platform: windows | linux | macos">
 </p>
 
 > **TUI-агент на Rust**: три зоны (лог / ввод / статус) с Rounded-рамками и
-> цветами из палитры FAI. Фон каждой зоны залит `theme.bg` — текст читаем на
-> светлой и тёмной палитре, набираемый промпт виден сразу в зоне «ввод». Ввод
+> шестью палитрами в стиле ФИИ МГУ (светлая FAI, лавандовая, тёплая paper,
+> тёмная FAI, midnight, Nord) — Ctrl-T переключает их на ходу. Фон каждой зоны
+> залит `theme.bg` — текст читаем на светлой и тёмной палитре, набираемый
+> промпт виден сразу в зоне «ввод». Ввод
 > уходит в живой агентский цикл «модель → вызов тула → результат → продолжение»
 > поверх провайдера **GigaChat** (OAuth + настоящий SSE-стрим, включая сборку
 > потокового `function_call`), инструменты read/write/list/bash заперты в
@@ -60,7 +62,7 @@
 ```sh
 cargo build              # debug: target/debug/faicode
 cargo build --release    # оптимизированный: target/release/faicode
-cargo test               # 89 тестов: unit + приёмочные на бинарнике
+cargo test               # 96 тестов: unit + приёмочные на бинарнике
 ```
 
 Как ещё можно собрать — см. [Сборка](#сборка).
@@ -71,11 +73,12 @@ cargo test               # 89 тестов: unit + приёмочные на б�
 faicode                       # запуск TUI, ввод промпта в нижней зоне
 faicode "привет"              # позиционный аргумент — автоотправка при старте
 faicode --prompt "привет"     # то же через флаг
+faicode --theme midnight      # тёмная палитра; Ctrl-T листает все шесть
 FAI_CLIENT_ID=... FAI_CLIENT_SECRET=... faicode   # провайдер настроен из env
 ```
 
 Зоны (R7): **лог** (всё доступное место сверху; при старте — многострочный
-ASCII-баннер faicode; длинные строки переносятся, вид автопрокручивается к
+ASCII-баннер FAICODE; длинные строки переносятся, вид автопрокручивается к
 последнему сообщению), **статус** (строка над вводом; модель, workspace,
 спиннер и секунды запроса, пока он идёт), **ввод** (последняя строка —
 набираемый текст виден сразу, акцентный цвет на фоне темы). Ответ модели
@@ -92,7 +95,7 @@ ASCII-баннер faicode; длинные строки переносятся, 
 | Enter | отправить запрос в агентский цикл (R2/R3/R5 на R1 с R6 и песочницей R4) |
 | Esc | выход (восстанавливает терминал) |
 | Ctrl-C | отмена текущего запроса (терминал остаётся); в простое — выход с восстановлением терминала (R7) |
-| Ctrl-T | переключить светлая/тёмная тема (hex-значения только из `src/theme.rs`) |
+| Ctrl-T | переключить тему по кругу (шесть палитр; hex-значения только из `src/theme.rs`) |
 | Ctrl-L | очистить лог (баннер возвращается) |
 | Ctrl-U | очистить ввод |
 
@@ -128,7 +131,7 @@ Rust, работают все стандартные сборки cargo:
 | запуск с флагами | `cargo run -- --headless --prompt hi` | всё после `--` уходит в CLI `faicode` |
 | установка локально | `cargo install --path .` | кладёт `faicode` в `~/.cargo/bin` (добавить в PATH) |
 | установка из реестра | `cargo install faicode` | заработает после `cargo publish` на crates.io |
-| тесты | `cargo test` | 89 тестов (unit + приёмочные на бинарнике) |
+| тесты | `cargo test` | 96 тестов (unit + приёмочные на бинарнике) |
 | проверка форматирования | `cargo fmt --check` | то же, что гоняет CI |
 
 Кросс-компиляция — как для любого Rust-бинарника: добавить таргет и собрать:
@@ -142,9 +145,29 @@ cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target aarch64-apple-darwin
 ```
 
-`theme.rs` — единственное место с hex-значениями цветов (светлая по умолчанию +
-тёмная); зоны TUI заливают `theme.bg`, так что контраст не зависит от фона
-терминала.
+`theme.rs` — единственное место с hex-значениями цветов (шесть палитр, светлая
+FAI по умолчанию); зоны TUI заливают `theme.bg`, так что контраст не зависит от
+фона терминала.
+
+### 🎨 Темы
+
+Все цвета живут в [`src/theme.rs`](src/theme.rs), остальной код работает только
+с семантическими ролями. Ctrl-T переключает темы по кругу, а зона статуса
+показывает активную палитру.
+
+| Тема | Тон | Основа |
+|---|---|---|
+| `fai` (по умолчанию) | светлая | палитра интерфейса ФИИ МГУ с [ai.msu.ru](https://ai.msu.ru) |
+| `violet` | светлая | лавандовые и небесные токены сайта с фиолетовым акцентом |
+| `paper` | светлая | тёплый бумажный фон с синим FAI |
+| `fai-dark` | тёмная | глубокий синий ФИИ МГУ |
+| `midnight` | тёмная | почти чёрный вариант фиолетового градиента сайта |
+| `nord` | тёмная | нейтральная палитра [Nord](https://www.nordtheme.com) |
+
+Выбор: `--theme NAME`, `FAI_THEME=NAME` или `theme = NAME` в конфиге. Алиасы
+`light`, `dark`, `lavender` соответствуют `fai`, `fai-dark`, `violet`.
+Неизвестное значение в файле или env игнорируется; неизвестный `--theme` —
+ошибка CLI.
 
 ## ⚙️ Настройки провайдера (и не только): за что отвечает каждая переменная
 
@@ -161,7 +184,7 @@ cargo build --release --target aarch64-apple-darwin
 | `FAI_TIMEOUT_SECS` | `--timeout SECS` | `timeout_secs` | Таймаут одного сетевого запроса reqwest (R1/R8): рвёт зависшее соединение чистым `Err`, не зависание | `120` |
 | `FAI_LEEWAY_SECS` | `--leeway SECS` | `leeway_secs` | Запас до истечения токена (сек), при котором `ensure_token` обновляет токен заранее (R1) | `120` |
 | `FAI_WORKSPACE` | `--workspace PATH` | `workspace` | Корень песочницы инструментов (R4): read/write/list/bash работают только внутри; путь вне или симлинк наружу → отказ | текущий каталог |
-| `FAI_THEME` | `--theme light\|dark` | `theme` | Тема TUI (R7): hex-значения палитры берутся только из `src/theme.rs`, здесь лишь выбор светлая/тёмная | `light` |
+| `FAI_THEME` | `--theme NAME` | `theme` | Тема TUI (R7): `fai`, `violet`, `paper`, `fai-dark`, `midnight`, `nord` (алиасы `light`, `dark`, `lavender`). Hex-значения палитр — только в `src/theme.rs` | `fai` |
 | `FAI_CONFIG` | `--config PATH` | — | Явный путь к конфиг-файлу настроек (обходит поиск `./fai.conf` и `~/.fai/config`) | — |
 
 Формат файла (`fai.conf` рядом с запуском, `~/.fai/config`, или `--config PATH`):
@@ -187,7 +210,8 @@ src/
              путей, отказ симлинкам, отмена шелла, лимит вывода 64 КиБ
   tui.rs     TUI-примитивы (R7): 3 зоны, Rounded-рамки, theme.bg, перенос,
              автопрокрутка, курсор, Ctrl-C
-  theme.rs   🎨 палитра FAI (ФИИ МГУ): светлая по умолчанию + тёмная — только здесь цвета
+  theme.rs   🎨 шесть палитр (FAI светлая/тёмная, violet, paper, midnight,
+             Nord) — только здесь есть цвета
   config.rs  настройки: CLI/env/файл/дефолты (R1/R8), FAI_CONFIG, валидация
   session.rs ограниченная многоходовая история + хелпер отмены
 ```
@@ -202,16 +226,16 @@ src/
 - 🔁 R3: битые аргументы → текст ошибки в результат, ретрай ≤ 3, не паника
 - 🧮 R5/R2: зацикленная модель → выход по лимиту шагов кодом 1; отмена прерывает шаг модели, игнорирующий токен; многоходовая история дописывается корректно
 - 🧰 R6: round-trip write/list, JSON-экранирование имён, отмена шелла реально убивает процесс, маркер лимита вывода
-- 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, заливка фона, автопрокрутка, клампинг курсора, Ctrl-C восстанавливает терминал
+- 🖥️ R7: три зоны, Rounded-глифы, цвета из theme, заливка фона, автопрокрутка, клампинг курсора, Ctrl-C восстанавливает терминал, Ctrl-T обходит все шесть тем по кругу
 - 🧾 R8: `cargo test` сам собирает актуальный `target/debug/faicode` и гоняет его без сети/секретов: пустой client_id → код 1 c одной JSON-строкой, битый флаг → код 1, `--help`/`--version` → код 0; headless с пустым промптом → код 1
-- ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, `FAI_CONFIG`, NaN temperature / нулевой timeout отвергаются, workspace пуст до `load`
+- ⚙️ config: дефолты, разбор файла (комментарии, кавычки, битые числа игнорируются), CLI бьёт env/файл, `FAI_CONFIG`, NaN temperature / нулевой timeout отвергаются, workspace пуст до `load`, имена тем и алиасы нормализуются, неизвестная тема игнорируется
 - 🧠 session: ограничение истории сохраняет целые ходы; TUI игнорирует устаревшие результаты отменённых прогонов
 
 ## 📦 Публикация
 
 После `git push` на GitHub динамические плашки загорятся сами:
 
-- **CI** — [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `cargo fmt --check` + `cargo build --all-targets` + `cargo test` на Ubuntu и Windows. Бейдж CI в шапке ведёт на `OWNER/REPO` — после push замени на свой путь (картинка статическая «cargo test» уже показывает 89 passed, так что README не битый и до этого).
+- **CI** — [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `cargo fmt --check` + `cargo build --all-targets` + `cargo test` на Ubuntu и Windows. Бейдж CI в шапке ведёт на `OWNER/REPO` — после push замени на свой путь (картинка статическая «cargo test» уже показывает 96 passed, так что README не битый и до этого).
 - **crates.io / docs.rs** — загорятся после `cargo publish` (бейджи уже канонические).
 
 ## 📄 Лицензия

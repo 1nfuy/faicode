@@ -4,12 +4,15 @@
 //! `=` не значимы), комментарии `#`/`;`, значения можно оборачивать в двойные
 //! или одинарные кавычки. Поддерживаемые ключи: `client_id`, `client_secret`,
 //! `auth_endpoint`, `api_endpoint`, `model`, `temperature`, `timeout_secs`,
-//! `leeway_secs`, `workspace`, `theme` (`light`/`dark`).
+//! `leeway_secs`, `workspace`, `theme` (`fai`, `violet`, `paper`, `fai-dark`,
+//! `midnight`, `nord`; алиасы `light`/`dark`/`lavender`).
 //!
 //! Чтение файла — только tokio::fs (async IO; блокирующего IO в async-путях
 //! нет, AGENTS.md). Никакого unwrap/expect вне тестов.
 
 use std::path::PathBuf;
+
+use crate::theme as fai_theme;
 
 /// Переопределения из CLI-флагов (R8 + настройки провайдера). `None` — флаг не
 /// задан, значение не трогаем (приоритет ниже env/файла не опускаем).
@@ -50,7 +53,7 @@ pub struct Config {
     pub leeway_secs: u64,
     /// Корень песочницы инструментов (R4).
     pub workspace: PathBuf,
-    /// Тема TUI: `light` (по умолчанию) / `dark`.
+    /// Тема TUI: каноническое имя из `theme::THEME_NAMES` (`fai` по умолчанию).
     pub theme: String,
 }
 
@@ -67,7 +70,7 @@ impl Default for Config {
             timeout_secs: 120,
             leeway_secs: 120,
             workspace: PathBuf::new(),
-            theme: "light".to_string(),
+            theme: fai_theme::DEFAULT_THEME.to_string(),
         }
     }
 }
@@ -124,9 +127,9 @@ impl Config {
         cfg
     }
 
-    /// Тема тёмная?
+    /// Тема тёмная? (по каноническому имени или алиасу)
     pub fn is_dark_theme(&self) -> bool {
-        self.theme.eq_ignore_ascii_case("dark")
+        fai_theme::is_dark_theme_name(&self.theme)
     }
 
     fn set_str(&mut self, key: &str, value: &str) {
@@ -154,9 +157,8 @@ impl Config {
             }
             "workspace" => self.workspace = PathBuf::from(value),
             "theme" => {
-                let v = value.to_lowercase();
-                if v == "light" || v == "dark" {
-                    self.theme = v;
+                if let Some(name) = fai_theme::normalize_theme_name(value) {
+                    self.theme = name.to_string();
                 }
             }
             _ => {}
@@ -313,6 +315,30 @@ mod tests {
         assert_eq!(cfg.timeout_secs, 60);
         assert_eq!(cfg.workspace, PathBuf::from("./ws"));
         assert!(cfg.is_dark_theme());
+    }
+
+    #[test]
+    fn config_theme_names_aliases_and_unknown_values() {
+        let cases = [
+            ("light", "fai", false),
+            ("fai", "fai", false),
+            ("dark", "fai-dark", true),
+            ("violet", "violet", false),
+            ("lavender", "violet", false),
+            ("paper", "paper", false),
+            ("midnight", "midnight", true),
+            ("nord", "nord", true),
+        ];
+        for (input, canonical, dark) in cases {
+            let cfg = Config::from_file_text(&format!("theme = {input}\n"));
+            assert_eq!(cfg.theme, canonical, "тема {input}");
+            assert_eq!(cfg.is_dark_theme(), dark, "тёмность темы {input}");
+        }
+
+        // Неизвестное значение из файла игнорируется, дефолт остаётся.
+        let cfg = Config::from_file_text("theme = solarized-neon\n");
+        assert_eq!(cfg.theme, "fai");
+        assert!(!cfg.is_dark_theme());
     }
 
     #[test]

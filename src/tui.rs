@@ -62,9 +62,23 @@ pub fn parse_color(hex: &str) -> Option<Color> {
     }
 }
 
+/// ASCII-баннер (R7): крупная надпись `FAICODE` в зоне лога.
+/// Ctrl-L возвращает её после очистки лога.
+pub const FAICODE_BANNER: &[&str] = &[
+    " _____     _     ___   ____   ___   ____   _____ ",
+    "|  ___|   / \\   |_ _| / ___| / _ \\ |  _ \\ | ____|",
+    "| |_     / _ \\   | | | |    | | | || | | ||  _|  ",
+    "|  _|   / ___ \\  | | | |___ | |_| || |_| || |___ ",
+    "|_|    /_/   \\_\\|___| \\____| \\___/ |____/ |_____|",
+];
+
 /// Палитра интерфейса (R7): все значения приходят из `theme.rs`.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
+    /// Каноническое имя темы (из `theme::THEME_NAMES`).
+    pub name: &'static str,
+    /// Тёмный фон — используется для стартовой темы и подписей.
+    pub dark: bool,
     pub bg: Color,
     pub surface: Color,
     pub fg: Color,
@@ -78,51 +92,190 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub fn light() -> Self {
+    fn palette(name: &'static str, dark: bool, colors: [&'static str; 10]) -> Self {
+        let parse = |hex: &str| parse_color(hex).unwrap_or(Color::Reset);
         Self {
-            bg: parse_color(fai_theme::LIGHT_BG).unwrap_or(Color::Reset),
-            surface: parse_color(fai_theme::LIGHT_SURFACE).unwrap_or(Color::Reset),
-            fg: parse_color(fai_theme::LIGHT_FG).unwrap_or(Color::Reset),
-            muted: parse_color(fai_theme::LIGHT_MUTED).unwrap_or(Color::Reset),
-            accent: parse_color(fai_theme::LIGHT_ACCENT).unwrap_or(Color::Reset),
-            emphasis: parse_color(fai_theme::LIGHT_EMPHASIS).unwrap_or(Color::Reset),
-            border: parse_color(fai_theme::LIGHT_BORDER).unwrap_or(Color::Reset),
-            ok: parse_color(fai_theme::LIGHT_OK).unwrap_or(Color::Reset),
-            warn: parse_color(fai_theme::LIGHT_WARN).unwrap_or(Color::Reset),
-            err: parse_color(fai_theme::LIGHT_ERR).unwrap_or(Color::Reset),
+            name,
+            dark,
+            bg: parse(colors[0]),
+            surface: parse(colors[1]),
+            fg: parse(colors[2]),
+            muted: parse(colors[3]),
+            accent: parse(colors[4]),
+            emphasis: parse(colors[5]),
+            border: parse(colors[6]),
+            ok: parse(colors[7]),
+            warn: parse(colors[8]),
+            err: parse(colors[9]),
         }
     }
 
+    /// Светлая FAI MSU тема `fai` (по умолчанию).
+    pub fn light() -> Self {
+        Self::palette(
+            "fai",
+            false,
+            [
+                fai_theme::LIGHT_BG,
+                fai_theme::LIGHT_SURFACE,
+                fai_theme::LIGHT_FG,
+                fai_theme::LIGHT_MUTED,
+                fai_theme::LIGHT_ACCENT,
+                fai_theme::LIGHT_EMPHASIS,
+                fai_theme::LIGHT_BORDER,
+                fai_theme::LIGHT_OK,
+                fai_theme::LIGHT_WARN,
+                fai_theme::LIGHT_ERR,
+            ],
+        )
+    }
+
+    /// Светлая лавандовая тема `violet`.
+    pub fn violet() -> Self {
+        Self::palette(
+            "violet",
+            false,
+            [
+                fai_theme::VIOLET_BG,
+                fai_theme::VIOLET_SURFACE,
+                fai_theme::VIOLET_FG,
+                fai_theme::VIOLET_MUTED,
+                fai_theme::VIOLET_ACCENT,
+                fai_theme::VIOLET_EMPHASIS,
+                fai_theme::VIOLET_BORDER,
+                fai_theme::VIOLET_OK,
+                fai_theme::VIOLET_WARN,
+                fai_theme::VIOLET_ERR,
+            ],
+        )
+    }
+
+    /// Тёплая светлая тема `paper`.
+    pub fn paper() -> Self {
+        Self::palette(
+            "paper",
+            false,
+            [
+                fai_theme::PAPER_BG,
+                fai_theme::PAPER_SURFACE,
+                fai_theme::PAPER_FG,
+                fai_theme::PAPER_MUTED,
+                fai_theme::PAPER_ACCENT,
+                fai_theme::PAPER_EMPHASIS,
+                fai_theme::PAPER_BORDER,
+                fai_theme::PAPER_OK,
+                fai_theme::PAPER_WARN,
+                fai_theme::PAPER_ERR,
+            ],
+        )
+    }
+
+    /// Тёмная FAI тема `fai-dark`.
     pub fn dark() -> Self {
-        Self {
-            bg: parse_color(fai_theme::DARK_BG).unwrap_or(Color::Reset),
-            surface: parse_color(fai_theme::DARK_SURFACE).unwrap_or(Color::Reset),
-            fg: parse_color(fai_theme::DARK_FG).unwrap_or(Color::Reset),
-            muted: parse_color(fai_theme::DARK_MUTED).unwrap_or(Color::Reset),
-            accent: parse_color(fai_theme::DARK_ACCENT).unwrap_or(Color::Reset),
-            emphasis: parse_color(fai_theme::DARK_EMPHASIS).unwrap_or(Color::Reset),
-            border: parse_color(fai_theme::DARK_BORDER).unwrap_or(Color::Reset),
-            ok: parse_color(fai_theme::DARK_OK).unwrap_or(Color::Reset),
-            warn: parse_color(fai_theme::DARK_WARN).unwrap_or(Color::Reset),
-            err: parse_color(fai_theme::DARK_ERR).unwrap_or(Color::Reset),
+        Self::palette(
+            "fai-dark",
+            true,
+            [
+                fai_theme::DARK_BG,
+                fai_theme::DARK_SURFACE,
+                fai_theme::DARK_FG,
+                fai_theme::DARK_MUTED,
+                fai_theme::DARK_ACCENT,
+                fai_theme::DARK_EMPHASIS,
+                fai_theme::DARK_BORDER,
+                fai_theme::DARK_OK,
+                fai_theme::DARK_WARN,
+                fai_theme::DARK_ERR,
+            ],
+        )
+    }
+
+    /// Тёмная тема `midnight` на основе градиента сайта.
+    pub fn midnight() -> Self {
+        Self::palette(
+            "midnight",
+            true,
+            [
+                fai_theme::MIDNIGHT_BG,
+                fai_theme::MIDNIGHT_SURFACE,
+                fai_theme::MIDNIGHT_FG,
+                fai_theme::MIDNIGHT_MUTED,
+                fai_theme::MIDNIGHT_ACCENT,
+                fai_theme::MIDNIGHT_EMPHASIS,
+                fai_theme::MIDNIGHT_BORDER,
+                fai_theme::MIDNIGHT_OK,
+                fai_theme::MIDNIGHT_WARN,
+                fai_theme::MIDNIGHT_ERR,
+            ],
+        )
+    }
+
+    /// Нейтральная тёмная тема `nord`.
+    pub fn nord() -> Self {
+        Self::palette(
+            "nord",
+            true,
+            [
+                fai_theme::NORD_BG,
+                fai_theme::NORD_SURFACE,
+                fai_theme::NORD_FG,
+                fai_theme::NORD_MUTED,
+                fai_theme::NORD_ACCENT,
+                fai_theme::NORD_EMPHASIS,
+                fai_theme::NORD_BORDER,
+                fai_theme::NORD_OK,
+                fai_theme::NORD_WARN,
+                fai_theme::NORD_ERR,
+            ],
+        )
+    }
+
+    /// Тема по имени или алиасу (`light`, `dark`, `lavender`, ...).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match fai_theme::normalize_theme_name(name)? {
+            "fai" => Some(Self::light()),
+            "violet" => Some(Self::violet()),
+            "paper" => Some(Self::paper()),
+            "fai-dark" => Some(Self::dark()),
+            "midnight" => Some(Self::midnight()),
+            "nord" => Some(Self::nord()),
+            _ => None,
         }
+    }
+
+    /// Все темы в порядке переключения Ctrl-T.
+    pub fn all() -> Vec<Self> {
+        fai_theme::THEME_NAMES
+            .iter()
+            .filter_map(|name| Self::from_name(name))
+            .collect()
+    }
+
+    /// Следующая тема по кругу (Ctrl-T).
+    pub fn next(self) -> Self {
+        let current = fai_theme::THEME_NAMES
+            .iter()
+            .position(|name| *name == self.name)
+            .unwrap_or(0);
+        let next = fai_theme::THEME_NAMES[(current + 1) % fai_theme::THEME_NAMES.len()];
+        Self::from_name(next).unwrap_or_else(Self::light)
     }
 
     pub fn is_dark(&self) -> bool {
-        self.bg == parse_color(fai_theme::DARK_BG).unwrap_or(Color::Reset)
+        self.dark
     }
 
     pub fn is_light(&self) -> bool {
-        self.bg == parse_color(fai_theme::LIGHT_BG).unwrap_or(Color::Reset)
+        !self.dark
     }
 }
 
-/// Светлая тема по умолчанию (R7): hex-значения из `theme.rs`.
+/// Светлая FAI MSU тема по умолчанию (R7): hex-значения из `theme.rs`.
 pub fn theme() -> Theme {
     Theme::light()
 }
 
-/// Тёмная тема (R7): hex-значения из `theme.rs`.
+/// Тёмная FAI тема (R7): hex-значения из `theme.rs`.
 pub fn dark_theme() -> Theme {
     Theme::dark()
 }
@@ -345,7 +498,7 @@ fn log_line_style(line: &str, theme: &Theme) -> Style {
         base.fg(theme.emphasis).add_modifier(Modifier::BOLD)
     } else if line.starts_with('◯') {
         base.fg(theme.fg)
-    } else if line.contains("____") || line.contains("|  _") || line.contains("| |_") {
+    } else if FAICODE_BANNER.contains(&line) {
         base.fg(theme.accent).add_modifier(Modifier::BOLD)
     } else {
         base.fg(theme.fg)
@@ -761,6 +914,66 @@ mod tests {
         assert_eq!(dark.bg, parse_color(fai_theme::DARK_BG).unwrap());
         assert!(!dark.is_light());
         assert!(dark.is_dark());
+    }
+
+    #[test]
+    fn r7_all_themes_resolve_with_distinct_names() {
+        let themes = Theme::all();
+        assert_eq!(themes.len(), fai_theme::THEME_NAMES.len());
+        for (theme, name) in themes.iter().zip(fai_theme::THEME_NAMES) {
+            assert_eq!(theme.name, name);
+        }
+        let mut names: Vec<&str> = themes.iter().map(|theme| theme.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), themes.len(), "имена тем не должны повторяться");
+        assert!(themes.iter().any(Theme::is_light));
+        assert_eq!(
+            themes.iter().filter(|theme| theme.is_dark()).count(),
+            3,
+            "тёмные: fai-dark, midnight, nord"
+        );
+    }
+
+    #[test]
+    fn r7_theme_aliases_and_cycle_cover_all_themes() {
+        assert_eq!(Theme::from_name("light").map(|t| t.name), Some("fai"));
+        assert_eq!(Theme::from_name("dark").map(|t| t.name), Some("fai-dark"));
+        assert_eq!(Theme::from_name("lavender").map(|t| t.name), Some("violet"));
+        assert!(Theme::from_name("no-such-theme").is_none());
+
+        let mut theme = theme();
+        let start = theme.name;
+        for _ in 0..fai_theme::THEME_NAMES.len() {
+            theme = theme.next();
+        }
+        assert_eq!(theme.name, start, "Ctrl-T обходит все темы по кругу");
+    }
+
+    #[test]
+    fn r7_banner_lines_are_accented() {
+        let theme = theme();
+        for line in FAICODE_BANNER {
+            let style = log_line_style(line, &theme);
+            assert_eq!(style.fg, Some(theme.accent));
+            assert!(style.add_modifier.contains(Modifier::BOLD));
+        }
+    }
+
+    #[test]
+    fn r7_banner_lines_spell_faicode_and_align() {
+        // Строки одинаковой ширины — буквы стоят ровно друг под другом.
+        let width = FAICODE_BANNER[0].chars().count();
+        assert_eq!(FAICODE_BANNER.len(), 5);
+        for line in FAICODE_BANNER {
+            assert_eq!(line.chars().count(), width, "неровная строка баннера");
+        }
+        // Каждая из семи букв занимает свой столбец: над `_` буквы A нет
+        // символа вертикальной черты — проверяем узнаваемые верхние глифы.
+        assert!(FAICODE_BANNER[1].contains("/ \\"), "буква A");
+        assert!(FAICODE_BANNER[1].contains("|_ _|"), "буква I");
+        assert!(FAICODE_BANNER[0].contains("___"), "C, O, D");
+        assert_eq!(FAICODE_BANNER[0].matches("_____").count(), 2, "F и E");
     }
 
     #[test]

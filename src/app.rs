@@ -2,8 +2,8 @@
 //!
 //! Три зоны (лог / ввод / статус) с Rounded-рамками, цвета из theme; ввод
 //! печатных символов, Backspace/Enter/Esc, Ctrl-C (отмена работающего запроса
-//! или выход в простое), Ctrl-T (светлая/тёмная тема), Ctrl-L (очистить лог),
-//! Ctrl-U (очистить ввод). Запрос уходит в агентский цикл R2/R3/R5 на
+//! или выход в простое), Ctrl-T (циклическое переключение тем), Ctrl-L
+//! (очистить лог), Ctrl-U (очистить ввод). Запрос уходит в агентский цикл R2/R3/R5 на
 //! провайдере R1 с инструментами R6 и песочницей workspace R4; ответ
 //! дописывается в лог. История диалога переживает запросы (Session, R2/R7),
 //! каждый следующий промпт уходит вместе с предыдущими ходами.
@@ -31,18 +31,7 @@ use crate::provider::GigaChatProvider;
 use crate::session::Session;
 use crate::tools::Tools;
 use crate::tui;
-
-/// ASCII-баннер (R7, «красивая надпись на несколько строк»): показывается в
-/// зоне лога при старте; Ctrl-L возвращает его после очистки.
-const FAICODE_BANNER: &[&str] = &[
-    "  ____        _        _                  ",
-    " |  _ \\      (_)      | |                 ",
-    " | |_) |_   _ _ _ __  | | _____ _ __ ___  ",
-    " |  _ <| | | | | '_ \\ | |/ / _ \\ '__/ __| ",
-    " | |_) | |_| | | | | ||   <  __/ |  \\__ \\ ",
-    " |____/ \\__,_|_|_| |_||_|\\_\\___|_|  |___/ ",
-    "                                          ",
-];
+use crate::tui::FAICODE_BANNER;
 
 /// Кадры спиннера, пока идёт запрос.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -248,16 +237,8 @@ fn handle_key(
             }
         }
         KeyCode::Char('t') if ctrl => {
-            *theme = if theme.is_dark() {
-                tui::theme()
-            } else {
-                tui::dark_theme()
-            };
-            state.status = if theme.is_dark() {
-                "theme: dark".to_string()
-            } else {
-                "theme: light".to_string()
-            };
+            *theme = (*theme).next();
+            state.status = format!("theme: {}", theme.name);
             false
         }
         KeyCode::Char('l') if ctrl => {
@@ -296,11 +277,7 @@ fn handle_key(
 /// (терминал восстановлен). Возвращает `Err` только при невозможности
 /// инициализировать терминал (вне TTY и т.п.).
 pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Result<()> {
-    let mut theme = if config.is_dark_theme() {
-        tui::dark_theme()
-    } else {
-        tui::theme()
-    };
+    let mut theme = tui::Theme::from_name(&config.theme).unwrap_or_else(tui::theme);
     let mut terminal_guard = tui::Terminal::init()?;
     let mut rat_terminal = tui::terminal()?;
 
@@ -490,5 +467,57 @@ mod tests {
         ));
         assert_eq!(state.log.len(), FAICODE_BANNER.len());
         assert!(!state.log.iter().any(|l| l == "noise"));
+    }
+
+    #[test]
+    fn ctrl_t_cycles_all_themes_in_order() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut theme = tui::theme();
+        assert_eq!(theme.name, "fai");
+
+        for expected in &crate::theme::THEME_NAMES[1..] {
+            assert!(!handle_key(
+                &KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                &mut state,
+                &mut theme,
+                &cfg,
+                &tx,
+            ));
+            assert_eq!(theme.name, *expected);
+            assert_eq!(state.status, format!("theme: {expected}"));
+        }
+
+        // Полный круг возвращает к теме по умолчанию.
+        assert!(!handle_key(
+            &KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &mut state,
+            &mut theme,
+            &cfg,
+            &tx,
+        ));
+        assert_eq!(theme.name, "fai");
+    }
+
+    #[test]
+    fn ctrl_t_toggles_dark_flag_and_banner_stays_accented() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut theme = tui::theme();
+        assert!(!theme.is_dark());
+        // fai -> violet -> paper -> fai-dark
+        for _ in 0..3 {
+            handle_key(
+                &KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                &mut state,
+                &mut theme,
+                &cfg,
+                &tx,
+            );
+        }
+        assert_eq!(theme.name, "fai-dark");
+        assert!(theme.is_dark());
     }
 }
