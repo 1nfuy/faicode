@@ -53,8 +53,6 @@ struct SseEvent {
 #[derive(Deserialize)]
 struct SseChoice {
     delta: Option<SseDelta>,
-    #[serde(default)]
-    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
