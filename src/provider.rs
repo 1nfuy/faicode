@@ -1,0 +1,1 @@
+//! Provider (R1): OAuth-токен GigaChat и SSE-стрим текста по кускам.
