@@ -454,6 +454,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_default_max_steps_is_40_and_exits_cleanly_no_hang() {
+        // R5: по умолчанию лимит — MAX_AGENT_STEPS (40). Модель всегда просит
+        // несуществующий тул: цикл не зависает, выходит чисто Err(MaxSteps(40)),
+        // и модель дёргается ровно 40 раз (шаг = один проход цикла, не ретрай).
+        struct CountingModel(std::sync::Mutex<usize>);
+
+        #[async_trait]
+        impl Model for CountingModel {
+            async fn step(
+                &self,
+                _messages: &[Message],
+                _token: &CancellationToken,
+            ) -> anyhow::Result<StepResponse> {
+                *self.0.lock().unwrap() += 1;
+                Ok(StepResponse::ToolCalls(vec![ToolCall {
+                    id: "c1".to_string(),
+                    name: "loop".to_string(),
+                    arguments: "{}".to_string(),
+                }]))
+            }
+        }
+
+        let model = Arc::new(CountingModel(std::sync::Mutex::new(0)));
+        let agent = Agent::new(model.clone(), vec![]);
+        let token = CancellationToken::new();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            agent.run("loop forever", &token),
+        )
+        .await;
+        assert!(res.is_ok(), "R5: агент завис вместо чистого выхода по лимиту шагов");
+        let err = res.unwrap().unwrap_err();
+        assert!(matches!(err, AgentError::MaxSteps(40)));
+        assert_eq!(*model.0.lock().unwrap(), MAX_AGENT_STEPS);
+    }
+
+    #[tokio::test]
+    async fn with_max_steps_zero_disables_limit() {
+        // R5: `with_max_steps(0)` — без лимита; модель, которая после двух
+        // вызовов тула возвращает финальный текст, завершается Ok, а не MaxSteps.
+        struct ThenTextModel(std::sync::Mutex<usize>);
+
+        #[async_trait]
+        impl Model for ThenTextModel {
+            async fn step(
+                &self,
+                _messages: &[Message],
+                _token: &CancellationToken,
+            ) -> anyhow::Result<StepResponse> {
+                let mut n = self.0.lock().unwrap();
+                *n += 1;
+                if *n <= 2 {
+                    Ok(StepResponse::ToolCalls(vec![ToolCall {
+                        id: "c1".to_string(),
+                        name: "loop".to_string(),
+                        arguments: "{}".to_string(),
+                    }]))
+                } else {
+                    Ok(StepResponse::Text("done after two tools".to_string()))
+                }
+            }
+        }
+
+        let model = Arc::new(ThenTextModel(std::sync::Mutex::new(0)));
+        let agent = Agent::new(model, vec![]).with_max_steps(0);
+        let token = CancellationToken::new();
+        let text = agent.run("no limit", &token).await.unwrap();
+        assert_eq!(text, "done after two tools");
+    }
+
+    #[tokio::test]
     async fn agent_max_steps_clean_exit_no_hang() {
         // Модель всегда просит тул, которого нет: цикл ограничен лимитом шагов,
         // выходит чисто (Err(MaxSteps)), не зависает.
