@@ -2,7 +2,7 @@
 name = "faicode"
 version = "0.1.0"
 edition = "2021"
-description = "Headless-агент на Rust: цикл «модель → тул → результат» поверх GigaChat (OAuth + SSE), песочница инструментов на workspace, TUI и JSON-режим с кодами 0/1/3"
+description = "TUI agent in Rust: 3-zone Rounded UI (log/input/status), live agent loop on GigaChat (OAuth + SSE stream), workspace-sandboxed tools, Ctrl-C cancel; headless mode (one JSON line on stdout, exit codes 0/1/3)"
 license = "MIT"
 readme = "README.md"
 

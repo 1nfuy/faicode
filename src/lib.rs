@@ -1,5 +1,5 @@
-//! faicode — агентский цикл (R2/R3/R5), провайдер GigaChat (R1), инструменты
-//! (R4/R6), TUI (R7), headless-режим (R8). Один крейт, без workspace.
+//! faicode — agent loop (R2/R3/R5), GigaChat provider (R1), tools (R4/R6),
+//! TUI (R7), headless mode (R8). One crate, no workspace.
 
 pub mod agent;
 pub mod app;
@@ -9,12 +9,12 @@ pub mod provider;
 pub mod session;
 pub mod theme;
 pub mod tools;
-/// TUI (R7): три зоны (лог / ввод / статус), Rounded-рамки, цвета из theme,
-/// Ctrl-C восстанавливает терминал.
+/// TUI (R7): three zones (log / input / status), Rounded borders, colors from
+/// theme, Ctrl-C restores the terminal.
 pub mod tui;
 
-/// Основные типы TUI (R7) в корне крейта — удобная точка входа для тестов
-/// и headless-кода.
+/// Core TUI types (R7) at the crate root — a convenient entry point for tests
+/// and headless code.
 pub use tui::{
     check_cancel, check_cancellation, ctrl_c_cancels, dark_theme, draw, handle_ctrl_c,
     handle_event, is_ctrl_c, layout, on_ctrl_c, parse_color, restore_on_ctrl_c, restore_terminal,
@@ -25,8 +25,8 @@ pub use tui::{
     ROUNDED_BORDERS, ROUNDED_GLYPHS,
 };
 
-/// Основные типы инструментов (R4/R6) в корне крейта — удобная точка входа
-/// для тестов и headless-кода (R8).
+/// Core tools types (R4/R6) at the crate root — a convenient entry point for
+/// tests and headless code (R8).
 pub use tools::{
     check_path, is_within, resolve_path, resolve_within, sandbox_path, tools, toolset, BashTool,
     FilesystemTools, FsTools, ListTool, ReadTool, ToolError, Tools, Toolset, WorkspaceTools,
@@ -34,23 +34,24 @@ pub use tools::{
     TOOL_NAMES,
 };
 
-/// Агентский цикл и его публичные типы (R2/R3/R5) — удобная точка входа для
-/// тестов и headless-кода (R8).
+/// Agent loop and its public types (R2/R3/R5) — a convenient entry point for
+/// tests and headless code (R8).
 pub use agent::{
     Agent, AgentError, Message, Model, StepResponse, ToolCall, ToolResult, MAX_AGENT_STEPS,
     MAX_ARGUMENT_RETRIES,
 };
 
-/// Headless-режим (R8): `run_headless` гоняет цикл и отдаёт JSON-строку для
-/// stdout плюс код возврата 0 / 1 / 3; `format_headless_error` — общий JSON
-/// сериализатор ошибок stdout (`{"error":"..."}`).
+/// Headless mode (R8): `run_headless` drives the loop and returns a JSON line
+/// for stdout plus an exit code 0 / 1 / 3; `format_headless_error` is the shared
+/// JSON serializer for stdout errors (`{"error":"..."}`).
 pub use headless::{format_headless_error, run_headless, HeadlessOutput};
 
-/// TUI-приложение (R7 + живой агент): `run_app` запускает TUI-цикл с
-/// агентским запросом на провайдере из конфига; `Config` — настройки
-/// провайдера (env/файл/CLI, см. `config`).
+/// TUI application (R7 + live agent): `run_app` starts the TUI loop with an
+/// agent request on the provider from the config; `Config` holds the provider
+/// settings (env/file/CLI, see `config`).
 pub use app::run_app;
 pub use config::Config;
 
-/// Провайдер GigaChat (R1) и его типы — удобная точка входа для headless-кода.
+/// GigaChat provider (R1) and its types — a convenient entry point for
+/// headless code.
 pub use provider::{GigaChatProvider, ProviderError, Result as ProviderResult, SseStream};

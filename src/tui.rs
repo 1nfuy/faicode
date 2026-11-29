@@ -342,16 +342,18 @@ pub fn draw(
             .collect()
     };
     let log_paragraph = Paragraph::new(log_text)
-        .block(zone_block("лог", theme))
+        .block(zone_block("log", theme))
         .style(Style::default().fg(theme.fg).bg(theme.bg));
-    // Ввод — акцентный текст на фоне темы: набираемый промпт виден сразу, а не
-    // «только после отправки» (тёмно-синий больше не лежит на чёрном).
+    // Input — accent text on the theme background: the prompt being typed is
+    // visible right away, not "only after sending" (dark text no longer sits
+    // on a black background).
     let input_paragraph = Paragraph::new(Text::raw(input))
-        .block(zone_block("ввод", theme))
+        .block(zone_block("input", theme))
         .style(Style::default().fg(theme.emphasis).bg(theme.bg));
-    // Статус — приглушённый текст, но фон залит, строка всегда читается.
+    // Status — muted text, but the background is filled, the line is always
+    // readable.
     let status_paragraph = Paragraph::new(Text::raw(status))
-        .block(zone_block("статус", theme))
+        .block(zone_block("status", theme))
         .style(Style::default().fg(theme.muted).bg(theme.bg));
     let inner = |area: Rect| {
         Rect::new(

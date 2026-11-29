@@ -54,7 +54,7 @@ async fn run_agent_request(
     let agent = Agent::new(model, tools);
     match agent.run(prompt, token).await {
         Ok(text) => Ok(text),
-        Err(AgentError::Cancelled) => Err("отменено".to_string()),
+        Err(AgentError::Cancelled) => Err("cancelled".to_string()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -96,7 +96,7 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
 
     let mut log: Vec<String> = FAICODE_BANNER.iter().map(|s| s.to_string()).collect();
     let mut input = String::new();
-    let mut status = "готов · Ctrl-T тема · Ctrl-C отмена/выход · Esc выход".to_string();
+    let mut status = "ready · Ctrl-T theme · Ctrl-C cancel/exit · Esc exit".to_string();
     let mut running = false;
     let mut run_token: Option<CancellationToken> = None;
     let config = config.clone();
@@ -129,7 +129,7 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
                                 if let Some(token) = run_token.take() {
                                     token.cancel();
                                     running = false;
-                                    status = "отменено".to_string();
+                                    status = "cancelled".to_string();
                                 } else {
                                     break;
                                 }
@@ -141,18 +141,18 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
                                     tui::dark_theme()
                                 };
                                 status = if theme.is_dark() {
-                                    "тема: тёмная".to_string()
+                                    "theme: dark".to_string()
                                 } else {
-                                    "тема: светлая".to_string()
+                                    "theme: light".to_string()
                                 };
                             }
                             KeyCode::Char('l') if ctrl => {
                                 log.clear();
-                                status = "лог очищен".to_string();
+                                status = "log cleared".to_string();
                             }
                             KeyCode::Char('u') if ctrl => {
                                 input.clear();
-                                status = "ввод очищен".to_string();
+                                status = "input cleared".to_string();
                             }
                             KeyCode::Char(c) => {
                                 if input.len() < 512 {
@@ -199,13 +199,13 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
                     if text.lines().count() == 0 {
                         log.push("◯ ".to_string());
                     }
-                    status = "готово".to_string();
+                    status = "done".to_string();
                     running = false;
                     run_token = None;
                 }
                 AppEvent::AgentDone(Err(msg)) => {
                     log.push(format!("✖ {}", msg));
-                    status = "ошибка".to_string();
+                    status = "error".to_string();
                     running = false;
                     run_token = None;
                 }
@@ -220,7 +220,7 @@ pub async fn run_app(config: &Config, initial_prompt: Option<String>) -> io::Res
         if rat_terminal
             .draw(|frame| {
                 let status_line = if running {
-                    format!("{} ⏳ {}", status, "запрос к модели…")
+                    format!("{} ⏳ {}", status, "request to model…")
                 } else {
                     status.clone()
                 };
@@ -253,7 +253,7 @@ fn submit_prompt(
         return;
     }
     log.push(format!("▸ {}", prompt));
-    *status = "запрос к модели…".to_string();
+    *status = "request to model…".to_string();
     *running = true;
     let token = CancellationToken::new();
     *run_token = Some(token.clone());
@@ -283,6 +283,6 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         let err = run_agent_request(&cfg, "hi", &token).await.unwrap_err();
-        assert_eq!(err, "отменено");
+        assert_eq!(err, "cancelled");
     }
 }

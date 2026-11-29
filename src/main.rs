@@ -1,17 +1,18 @@
-//! faicode — TUI-агент (R7) с headless-режимом (R8): JSON в stdout, коды
-//! возврата 0 / 1 / 3.
+//! faicode — TUI agent (R7) with a headless mode (R8): JSON on stdout, exit
+//! codes 0 / 1 / 3.
 //!
-//! Основной режим — TUI (R7): три зоны (лог / ввод / статус), Rounded-рамки,
-//! цвета из theme, Ctrl-C восстанавливает терминал; ввод уходит в агентский
-//! цикл (R2/R3/R5) на провайдере (R1) с инструментами (R6) и песочницей
-//! workspace (R4). Headless (`--headless`) — промпт из `--prompt` /
-//! позиционного аргумента / stdin, в stdout ровно одна JSON-строка
-//! (`{"result":"..."}` / `{"error":"..."}`), коды 0 (успех) / 1 (ошибка) / 3
-//! (отмена). Настройки провайдера: CLI-флаги > env (`FAI_*`) > конфиг-файл
-//! (`--config`, `./fai.conf`, `~/.fai/config`) > дефолты.
+//! Default mode is the TUI (R7): three zones (log / input / status), Rounded
+//! borders, colors from theme, Ctrl-C restores the terminal; the input goes to
+//! the agent loop (R2/R3/R5) on the provider (R1) with tools (R6) and the
+//! workspace sandbox (R4). Headless (`--headless`) reads the prompt from
+//! `--prompt` / a positional argument / stdin and prints exactly one JSON line
+//! to stdout (`{"result":"..."}` / `{"error":"..."}`), exit codes 0 (success) /
+//! 1 (error) / 3 (cancelled). Provider settings priority: CLI flags > env
+//! (`FAI_*`) > config file (`--config`, `./fai.conf`, `~/.fai/config`) >
+//! defaults.
 //!
-//! Никакого блокирующего IO в async: чтение stdin/конфига — tokio::fs/tokio::io,
-//! Ctrl-C — tokio::signal. Никаких unwrap/expect. Цвета — только src/theme.rs.
+//! No blocking IO in async: stdin/config reading is tokio::fs/tokio::io,
+//! Ctrl-C is tokio::signal. No unwrap/expect. Colors only in src/theme.rs.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -253,14 +254,14 @@ async fn main() {
     if args.help {
         // Справка — не прогон: текст в stdout, код 0 (R8: 0 — успех).
         println!(
-            "faicode — TUI-агент (R7) с headless-режимом (R8)\n\
-             использование: fai [--tui | --headless] [--prompt ТЕКСТ] [--workspace ПУТЬ]\n\
+            "faicode — TUI agent (R7) with headless mode (R8)\n\
+             usage: faicode [--tui | --headless] [--prompt TEXT] [--workspace PATH]\n\
                             [--config PATH] [--client-id ID] [--client-secret SECRET]\n\
                             [--auth-endpoint URL] [--api-endpoint URL] [--model NAME]\n\
                             [--temperature N] [--timeout SECS] [--leeway SECS] [--theme light|dark]\n\
                             [--help] [--version]\n\
-             TUI по умолчанию; headless: stdout — одна JSON-строка {{\"result\":\"...\"}} / {{\"error\":\"...\"}}\n\
-             коды возврата: 0 — успех, 1 — ошибка, 3 — отмена\n"
+             TUI by default; headless: stdout is one JSON line {{\"result\":\"...\"}} / {{\"error\":\"...\"}}\n\
+             exit codes: 0 — success, 1 — error, 3 — cancelled\n"
         );
         std::process::exit(0);
     }
