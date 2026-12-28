@@ -40,6 +40,18 @@ _Avoid_: JSON retry, parse retry
 An operation the model can request during the agent loop.
 _Avoid_: Function, command, action
 
+**Tool call**:
+A model's request to execute a Tool with a JSON argument payload.
+_Avoid_: Function call, function, action
+
+**Tool result**:
+The output of executing a Tool call, returned to the model as the tool message that follows it.
+_Avoid_: Tool output, tool response
+
+**Reasoning**:
+Model-generated text produced while working out an answer, distinct from the answer, tool calls, and their results. Shown to the user but not part of the conversation history.
+_Avoid_: Thinking, thought, chain of thought, reasoning message
+
 **Cancellation**:
 A request to stop an in-progress operation and exit cleanly rather than panic or hang.
 _Avoid_: Abort, kill, timeout
