@@ -102,7 +102,7 @@ pub async fn save_session(dir: &Path, saved: &SavedSession) -> Result<(), String
         .map_err(|e| format!("rename {}: {e}", path.display()))
 }
 
-/// Диалог TUI (R7): история сообщений и токен отмены текущего запроса.
+/// Диалог TUI (R7): история сообщений между запросами.
 #[derive(Debug, Default, Clone)]
 pub struct Session {
     messages: Vec<Message>,

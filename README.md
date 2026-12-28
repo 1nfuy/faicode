@@ -64,7 +64,8 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
   provider/model/credential set a name; `--profile work` (or `FAI_PROFILE`)
   picks one, `--list-profiles` lists them.
 - **Real streaming** — responses are consumed as SSE chunks, including
-  incrementally assembled tool-call arguments. Text appears as it arrives.
+  incrementally assembled tool-call arguments; the provider reassembles each
+  response (text or tool calls) before the agent loop and TUI consume it.
 - **Three-zone TUI** — log, status and input with Rounded borders; six palettes
   (FAI MSU light/dark, lavender, warm paper, midnight, Nord) live only in
   `src/theme.rs`, and Ctrl-T cycles them.
@@ -489,7 +490,7 @@ src/
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --all-targets          # 137 tests: 125 unit + 12 binary acceptance
+cargo test --all-targets          # 137 tests: 131 unit + 6 binary acceptance
 cargo build --release
 ```
 

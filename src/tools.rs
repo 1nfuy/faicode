@@ -668,14 +668,16 @@ mod tests {
         let ws = temp_workspace();
         let target = temp_workspace();
         let link = ws.join("link-out");
-        let made = if cfg!(windows) {
-            std::os::windows::fs::symlink_dir(&target, &link).ok()
-        } else {
+        let made = {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(&target, &link).ok()
+            }
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink(&target, &link).ok()
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(windows, unix)))]
             {
                 None
             }

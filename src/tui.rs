@@ -436,24 +436,6 @@ pub fn zones_array(area: Rect) -> [Rect; 3] {
     [zones.log, zones.status, zones.input]
 }
 
-/// Три зоны с другим порядком нижних строк: лог сверху, ввод сразу под ним,
-/// статус последней строкой (тоже «лог / ввод / статус», строки поменяны).
-pub fn layout_input_above_status(area: Rect) -> Zones {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(ZONE_BORDERED_HEIGHT),
-            Constraint::Length(ZONE_BORDERED_HEIGHT),
-            Constraint::Length(ZONE_BORDERED_HEIGHT),
-        ])
-        .split(area);
-    Zones {
-        log: chunks[0],
-        input: chunks[1],
-        status: chunks[2],
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Отрисовка (R7): три зоны с Rounded-рамками, цвета из theme.
 // ---------------------------------------------------------------------------

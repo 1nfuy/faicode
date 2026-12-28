@@ -101,8 +101,8 @@ fn parse_tokens(tokens: &[String]) -> Result<CliArgs, String> {
     while let Some(token) = iter.next() {
         match token.as_str() {
             "--headless" => {
-                // Headless — режим по умолчанию для bin; флаг принимается
-                // для совместимости и ничего не меняет.
+                // Headless-режим (R8); TUI — режим по умолчанию, поэтому
+                // флаг явно включает headless (если не задан --tui).
                 args.headless = true;
             }
             "--tui" => {
@@ -574,15 +574,16 @@ mod tests {
         assert!(err.contains("больше нуля"), "zero timeout rejected: {err}");
     }
 
-    /// Собрать (актуальный) бинарник fai для bin-тестов R8.
+    /// Собрать (актуальный) бинарник faicode для bin-тестов R8.
     ///
     /// `cargo test` не пересобирает dev-артефакт `target/debug/faicode.exe`
-    /// (только тестовый бинарник), а `CARGO_BIN_EXE_fai` в unit-тестах самого
-    /// bin-крейта cargo не выставляет — поэтому собираем `cargo build --bin
-    /// fai` из теста один раз (OnceLock; блокирующий IO в тесте допустим —
-    /// запрет касается async-путей, не приёмочных тестов). Падаем с причиной,
-    /// если собрать невозможно: тест честно красный, а не «зелёный на старом
-    /// артефакте» (именно старый faicode.exe и давал exit 0 вместо 1).
+    /// (только тестовый бинарник), а `CARGO_BIN_EXE_faicode` в unit-тестах
+    /// самого bin-крейта cargo не выставляет — поэтому собираем `cargo build
+    /// --bin faicode` из теста один раз (OnceLock; блокирующий IO в тесте
+    /// допустим — запрет касается async-путей, не приёмочных тестов). Падаем
+    /// с причиной, если собрать невозможно: тест честно красный, а не
+    /// «зелёный на старом артефакте» (именно старый faicode.exe и давал
+    /// exit 0 вместо 1).
     fn fai_bin() -> &'static std::path::PathBuf {
         use std::sync::OnceLock;
 
