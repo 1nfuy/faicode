@@ -16,6 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Лимит шагов агентского цикла (R5): чистый выход вместо зависания.
@@ -58,6 +59,35 @@ pub enum StepResponse {
     ToolCalls(Vec<ToolCall>),
 }
 
+/// Полный итог шага модели: ответ плюс display-only reasoning и preamble.
+///
+/// `reasoning` и `preamble` показываются человеку в TUI, но никогда не
+/// попадают в историю диалога модели (ADR 0003).
+#[derive(Debug, Clone)]
+pub struct StepOutput {
+    pub response: StepResponse,
+    pub reasoning: String,
+    pub preamble: String,
+}
+
+/// Событие прогресса агента для живого отображения в TUI (R13).
+/// Это display-only поток: история модели от него не зависит.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEvent {
+    /// Провайдер вернул reasoning за шаг.
+    Reasoning(String),
+    /// Обычный текст ассистента, пришедший вместе с вызовом тула.
+    Preamble(String),
+    /// Агент начал исполнять вызов тула.
+    ToolCallStarted { name: String, arguments: String },
+    /// Тул завершился (одно событие на вызов, после ретраев R3).
+    ToolResult {
+        name: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
 /// Ошибки агентского цикла (R2/R3/R5): чистый выход, не паника.
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -91,6 +121,20 @@ pub trait Model: Send + Sync {
         messages: &[Message],
         token: &CancellationToken,
     ) -> anyhow::Result<StepResponse>;
+
+    /// Шаг с display-only reasoning/preamble. Провайдеры переопределяют;
+    /// заглушки и старые реализации работают через [`Model::step`].
+    async fn step_with_output(
+        &self,
+        messages: &[Message],
+        token: &CancellationToken,
+    ) -> anyhow::Result<StepOutput> {
+        Ok(StepOutput {
+            response: self.step(messages, token).await?,
+            reasoning: String::new(),
+            preamble: String::new(),
+        })
+    }
 }
 
 /// Инструмент, который исполняет агент (R6: read, write, list, bash).
@@ -107,6 +151,7 @@ pub struct Agent {
     model: Arc<dyn Model>,
     tools: Vec<Arc<dyn Tool>>,
     max_steps: usize,
+    events: Option<mpsc::UnboundedSender<AgentEvent>>,
 }
 
 impl Agent {
@@ -116,6 +161,7 @@ impl Agent {
             model,
             tools,
             max_steps: MAX_AGENT_STEPS,
+            events: None,
         }
     }
 
@@ -123,6 +169,19 @@ impl Agent {
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps;
         self
+    }
+
+    /// Подключить приёмник display-only событий прогресса (R13). Headless
+    /// режим приёмник не подключает и остаётся без изменений.
+    pub fn with_events(mut self, events: mpsc::UnboundedSender<AgentEvent>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(event);
+        }
     }
 
     /// Прогнать цикл: промпт -> (шаг модели -> исполнение тулов -> результат
@@ -178,14 +237,23 @@ impl Agent {
             }
             // Отмена рвёт шаг модели даже если реализация `Model` сама токен
             // не проверяет: select возвращает управление сразу.
-            let response = tokio::select! {
+            let output = tokio::select! {
                 _ = token.cancelled() => return Err(AgentError::Cancelled),
-                result = self.model.step(messages, token) => match result {
+                result = self.model.step_with_output(messages, token) => match result {
                     Ok(r) => r,
                     Err(e) => return Err(AgentError::Model(e.to_string())),
                 },
             };
-            match response {
+            // R13/ADR 0003: reasoning и preamble показываются, но в историю
+            // модели не попадают. Порядок событий: reasoning -> preamble ->
+            // вызовы тулов.
+            if !output.reasoning.is_empty() {
+                self.emit(AgentEvent::Reasoning(output.reasoning));
+            }
+            if !output.preamble.is_empty() {
+                self.emit(AgentEvent::Preamble(output.preamble));
+            }
+            match output.response {
                 StepResponse::Text(text) => return Ok(text),
                 StepResponse::ToolCalls(calls) => {
                     let mut results = Vec::with_capacity(calls.len());
@@ -193,7 +261,21 @@ impl Agent {
                         if token.is_cancelled() {
                             return Err(AgentError::Cancelled);
                         }
+                        self.emit(AgentEvent::ToolCallStarted {
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        });
                         let result = self.execute_tool_call(call, token).await;
+                        if token.is_cancelled() {
+                            // Отмена в полёте: результат тула в лог не
+                            // показываем, в историю не пишем.
+                            return Err(AgentError::Cancelled);
+                        }
+                        self.emit(AgentEvent::ToolResult {
+                            name: result.name.clone(),
+                            content: result.content.clone(),
+                            is_error: result.is_error,
+                        });
                         results.push(result);
                     }
                     // История: что вернула модель (вызовы тулов) + результаты тулов —
@@ -753,5 +835,168 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Cancelled));
+    }
+
+    /// Модель с полным `StepOutput`: reasoning + preamble + ответ.
+    struct FakeOutputModel {
+        outputs: std::sync::Mutex<Vec<StepOutput>>,
+        seen_messages: std::sync::Mutex<Vec<Message>>,
+    }
+
+    impl FakeOutputModel {
+        fn new(outputs: Vec<StepOutput>) -> Arc<Self> {
+            Arc::new(Self {
+                outputs: std::sync::Mutex::new(outputs),
+                seen_messages: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Model for FakeOutputModel {
+        async fn step(
+            &self,
+            _messages: &[Message],
+            _token: &CancellationToken,
+        ) -> anyhow::Result<StepResponse> {
+            anyhow::bail!("step() must not be called when step_with_output() is overridden")
+        }
+
+        async fn step_with_output(
+            &self,
+            messages: &[Message],
+            _token: &CancellationToken,
+        ) -> anyhow::Result<StepOutput> {
+            if let Ok(mut seen) = self.seen_messages.lock() {
+                seen.clear();
+                seen.extend_from_slice(messages);
+            }
+            let mut outputs = self
+                .outputs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("outputs poisoned"))?;
+            if outputs.is_empty() {
+                return Ok(StepOutput {
+                    response: StepResponse::Text("done".to_string()),
+                    reasoning: String::new(),
+                    preamble: String::new(),
+                });
+            }
+            Ok(outputs.remove(0))
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_events_are_ordered_and_reasoning_is_not_in_history() {
+        let model = FakeOutputModel::new(vec![
+            StepOutput {
+                response: StepResponse::ToolCalls(vec![ToolCall {
+                    id: "c1".to_string(),
+                    name: "echo".to_string(),
+                    arguments: r#"{"x":1}"#.to_string(),
+                }]),
+                reasoning: "думаю".to_string(),
+                preamble: "сейчас вызову".to_string(),
+            },
+            StepOutput {
+                response: StepResponse::Text("final".to_string()),
+                reasoning: "итог".to_string(),
+                preamble: String::new(),
+            },
+        ]);
+        let tool = FakeTool::new("echo");
+        // R3: два падения тула до успеха — событие результата всё равно одно.
+        *tool.fail_times.lock().unwrap() = 2;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let agent = Agent::new(model.clone(), vec![tool]).with_events(tx);
+        let token = CancellationToken::new();
+        let mut history = Vec::new();
+        let text = agent
+            .run_conversation(&mut history, "hi", &token)
+            .await
+            .unwrap();
+        assert_eq!(text, "final");
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::Reasoning("думаю".to_string()),
+                AgentEvent::Preamble("сейчас вызову".to_string()),
+                AgentEvent::ToolCallStarted {
+                    name: "echo".to_string(),
+                    arguments: r#"{"x":1}"#.to_string(),
+                },
+                AgentEvent::ToolResult {
+                    name: "echo".to_string(),
+                    content: r#"ok: {"x":1}"#.to_string(),
+                    is_error: false,
+                },
+                AgentEvent::Reasoning("итог".to_string()),
+            ]
+        );
+
+        // ADR 0003: reasoning/preamble не попали в историю модели.
+        assert_eq!(history.len(), 4);
+        assert!(history.iter().all(|m| !m.content.contains("думаю")
+            && !m.content.contains("сейчас вызову")
+            && !m.content.contains("итог")));
+        // Второй шаг видел вызов и результат тула, но не display-only текст.
+        let seen = model.seen_messages.lock().unwrap().clone();
+        assert!(seen.iter().any(|m| m.role == "tool"));
+        assert!(seen
+            .iter()
+            .all(|m| !m.content.contains("думаю") && !m.content.contains("сейчас вызову")));
+    }
+
+    /// Тул, который отменяет токен прямо во время вызова.
+    struct CancelDuringCallTool;
+
+    #[async_trait]
+    impl Tool for CancelDuringCallTool {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        async fn call(
+            &self,
+            _arguments: &str,
+            token: &CancellationToken,
+        ) -> anyhow::Result<String> {
+            token.cancel();
+            anyhow::bail!("cancelled")
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_tool_call_emits_no_tool_result_event() {
+        let model = FakeOutputModel::new(vec![StepOutput {
+            response: StepResponse::ToolCalls(vec![ToolCall {
+                id: "c1".to_string(),
+                name: "slow".to_string(),
+                arguments: "{}".to_string(),
+            }]),
+            reasoning: String::new(),
+            preamble: String::new(),
+        }]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let agent = Agent::new(model, vec![Arc::new(CancelDuringCallTool)]).with_events(tx);
+        let token = CancellationToken::new();
+        let err = agent.run("go", &token).await.unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled));
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            vec![AgentEvent::ToolCallStarted {
+                name: "slow".to_string(),
+                arguments: "{}".to_string(),
+            }]
+        );
     }
 }

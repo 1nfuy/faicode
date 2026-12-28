@@ -27,7 +27,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Message, Model, StepResponse, ToolCall, ToolResult};
+use crate::agent::{Message, Model, StepOutput, StepResponse, ToolCall, ToolResult};
 
 /// Ошибки провайдера (R1).
 #[derive(Error, Debug)]
@@ -76,6 +76,10 @@ struct SseDelta {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
     function_call: Option<SseFunctionCall>,
 }
 
@@ -87,11 +91,12 @@ struct SseFunctionCall {
     arguments: Option<String>,
 }
 
-/// Событие внутреннего SSE-канала: текст и/или дельта вызова функции.
+/// Событие внутреннего SSE-канала: текст, reasoning и/или дельта вызова функции.
 #[derive(Debug, Clone)]
 enum StreamEvent {
     Delta {
         content: Option<String>,
+        reasoning: Option<String>,
         function_call: Option<FunctionCallDelta>,
     },
 }
@@ -508,6 +513,14 @@ impl Model for GigaChatProvider {
         messages: &[Message],
         token: &CancellationToken,
     ) -> anyhow::Result<StepResponse> {
+        Ok(self.step_with_output(messages, token).await?.response)
+    }
+
+    async fn step_with_output(
+        &self,
+        messages: &[Message],
+        token: &CancellationToken,
+    ) -> anyhow::Result<StepOutput> {
         if token.is_cancelled() {
             return Err(anyhow::anyhow!("cancelled"));
         }
@@ -516,6 +529,7 @@ impl Model for GigaChatProvider {
             .start_stream(body, token)
             .map_err(|e| anyhow::anyhow!("provider: {e}"))?;
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut call_name = String::new();
         let mut call_arguments = String::new();
         let mut has_call = false;
@@ -535,8 +549,12 @@ impl Model for GigaChatProvider {
                 Some(Err(e)) => return Err(anyhow::anyhow!("provider: {e}")),
                 Some(Ok(StreamEvent::Delta {
                     content,
+                    reasoning: reasoning_delta,
                     function_call,
                 })) => {
+                    if let Some(reasoning_delta) = reasoning_delta {
+                        reasoning.push_str(&reasoning_delta);
+                    }
                     if let Some(content) = content {
                         text.push_str(&content);
                     }
@@ -560,13 +578,23 @@ impl Model for GigaChatProvider {
             } else {
                 call_arguments
             };
-            Ok(StepResponse::ToolCalls(vec![ToolCall {
-                id: uuid_like(),
-                name: call_name,
-                arguments,
-            }]))
+            // ADR 0003: обычный content рядом с вызовом тула — preamble
+            // (display-only), в историю модели он не попадает.
+            Ok(StepOutput {
+                response: StepResponse::ToolCalls(vec![ToolCall {
+                    id: uuid_like(),
+                    name: call_name,
+                    arguments,
+                }]),
+                reasoning,
+                preamble: text,
+            })
         } else {
-            Ok(StepResponse::Text(text))
+            Ok(StepOutput {
+                response: StepResponse::Text(text),
+                reasoning,
+                preamble: String::new(),
+            })
         }
     }
 }
@@ -583,9 +611,23 @@ fn parse_sse_data(data: &str) -> Result<Option<StreamEvent>> {
     };
     let SseDelta {
         content,
+        reasoning_content,
+        reasoning,
         function_call,
     } = delta;
     let content = content.filter(|c| !c.is_empty());
+    let mut reasoning_text = String::new();
+    if let Some(part) = reasoning_content {
+        reasoning_text.push_str(&part);
+    }
+    if let Some(part) = reasoning {
+        reasoning_text.push_str(&part);
+    }
+    let reasoning = if reasoning_text.is_empty() {
+        None
+    } else {
+        Some(reasoning_text)
+    };
     let function_call = function_call.and_then(|call| {
         let delta = FunctionCallDelta {
             name: call.name.filter(|n| !n.is_empty()),
@@ -597,11 +639,12 @@ fn parse_sse_data(data: &str) -> Result<Option<StreamEvent>> {
             None
         }
     });
-    if content.is_none() && function_call.is_none() {
+    if content.is_none() && reasoning.is_none() && function_call.is_none() {
         return Ok(None);
     }
     Ok(Some(StreamEvent::Delta {
         content,
+        reasoning,
         function_call,
     }))
 }
@@ -834,9 +877,11 @@ mod tests {
         match text {
             StreamEvent::Delta {
                 content,
+                reasoning,
                 function_call,
             } => {
                 assert_eq!(content.as_deref(), Some("hi"));
+                assert!(reasoning.is_none());
                 assert!(function_call.is_none());
             }
         }
@@ -849,9 +894,11 @@ mod tests {
         match call {
             StreamEvent::Delta {
                 content,
+                reasoning,
                 function_call,
             } => {
                 assert!(content.is_none());
+                assert!(reasoning.is_none());
                 let call = function_call.unwrap_or_default();
                 assert_eq!(call.name.as_deref(), Some("read"));
                 assert_eq!(call.arguments.as_deref(), Some(r#"{"path""#));
@@ -863,6 +910,33 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(parse_sse_data(r#"{"choices":[]}"#).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_sse_reasoning_accepts_both_field_names() {
+        let event = parse_sse_data(r#"{"choices":[{"delta":{"reasoning_content":" думаю"}}]}"#)
+            .unwrap()
+            .unwrap();
+        match event {
+            StreamEvent::Delta {
+                content,
+                reasoning,
+                function_call,
+            } => {
+                assert!(content.is_none());
+                assert_eq!(reasoning.as_deref(), Some(" думаю"));
+                assert!(function_call.is_none());
+            }
+        }
+
+        let event = parse_sse_data(r#"{"choices":[{"delta":{"reasoning":" шаг 2"}}]}"#)
+            .unwrap()
+            .unwrap();
+        match event {
+            StreamEvent::Delta { reasoning, .. } => {
+                assert_eq!(reasoning.as_deref(), Some(" шаг 2"));
+            }
+        }
     }
 
     #[test]

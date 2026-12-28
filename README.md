@@ -5,7 +5,7 @@ agent loop on top of **GigaChat** (OAuth + SSE) or **any OpenAI-compatible
 chat/completions API**, workspace-guarded tools, and a scriptable headless mode.
 
 <p>
-  <img src="https://img.shields.io/badge/tests-137%20passing-brightgreen" alt="tests: 137 passing">
+  <img src="https://img.shields.io/badge/tests-149%20passing-brightgreen" alt="tests: 149 passing">
   <img src="https://img.shields.io/badge/rust-edition%202021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational" alt="platforms: Windows, Linux, macOS">
@@ -66,6 +66,11 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
 - **Real streaming** — responses are consumed as SSE chunks, including
   incrementally assembled tool-call arguments; the provider reassembles each
   response (text or tool calls) before the agent loop and TUI consume it.
+- **Live reasoning and tool progress** — each model step's reasoning appears
+  as a collapsed `◇ Thinking` block (Ctrl-R toggles the newest), tool calls
+  show as `⚙` lines, results as `↳` (errors `✖`), and answers/preambles render
+  a Markdown subset (bold, italic, inline code, headings, lists, quotes,
+  fenced code blocks).
 - **Three-zone TUI** — log, status and input with Rounded borders; six palettes
   (FAI MSU light/dark, lavender, warm paper, midnight, Nord) live only in
   `src/theme.rs`, and Ctrl-T cycles them.
@@ -82,7 +87,7 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
   the display log and prompt history; `--new` starts over.
 - **Async all the way down** — tokio for HTTP, files, processes, stdin and
   signals; no blocking IO in async paths.
-- **Offline test suite** — 137 tests, including acceptance tests that run the
+- **Offline test suite** — 149 tests, including acceptance tests that run the
   actual binary; no network or credentials required.
 
 ## Requirements
@@ -160,8 +165,8 @@ Zones:
 
 | Zone | What it shows |
 |---|---|
-| **log** | ASCII banner on start, `▸` requests, `◯` model answers, `✖` errors; long lines wrap and the view follows the newest line until you scroll up |
-| **status** | idle: `ready · profile · provider · model · workspace · Ctrl-T theme · Ctrl-L clear · Esc exit` (the profile is omitted when none is selected); running: spinner, current phase and elapsed seconds; scrolled: `↑ N lines · Esc to follow` (takes precedence) |
+| **log** | ASCII banner on start, `▸` requests, collapsed `◇ Thinking` blocks, `⚙` tool calls, `↳` tool results (errors `✖`), `◯` answers/preambles rendered as a Markdown subset, `✖` errors; long lines wrap and the view follows the newest line until you scroll up |
+| **status** | idle: `ready · profile · provider · model · workspace · Ctrl-T theme · Ctrl-R thinking · Ctrl-L clear · Esc exit` (the profile is omitted when none is selected); running: spinner, current activity (`request to model…` / `running <tool>…`) and elapsed seconds; scrolled: `↑ N lines · Esc to follow` (takes precedence) |
 | **input** | the prompt you are typing (512 characters max), cursor placed where you type |
 
 Keys:
@@ -178,8 +183,18 @@ Keys:
 | Esc | return the log to follow when scrolled; otherwise quit when idle (ignored while a request is running) |
 | Ctrl-C | cancel the running request; quit when idle — the terminal is restored in both cases |
 | Ctrl-T | cycle through all six themes |
+| Ctrl-R | expand or collapse the newest `◇ Thinking` block |
 | Ctrl-L | clear the log (the banner comes back) |
 | Ctrl-U | clear the input |
+
+While a request runs, each step's reasoning is appended collapsed as
+`◇ Thinking (N lines) ▸`; Ctrl-R expands it (lines prefixed `◇`, Markdown
+rendered) and toggles it back. Tool calls show as `⚙ name args` (newlines
+escaped, arguments previewed up to 200 characters), results as `↳` (first 20
+lines or 2 KiB, then `… N more lines`), failed results as `✖`. Reasoning,
+preambles and tool progress are display-only: they are saved in the session log
+but never replayed into the model's context (see ADR 0003). Headless output is
+unchanged.
 
 Each prompt and answer is appended to a bounded dialog history (64 messages,
 whole turns only), so follow-up questions keep context without growing forever.
@@ -188,8 +203,9 @@ whole turns only), so follow-up questions keep context without growing forever.
 
 One conversation per workspace is saved automatically to
 `$HOME/.fai/sessions/<fnv1a-hex>.json` (`%USERPROFILE%\.fai\sessions\` on
-Windows): the model context (64 messages), the display log (10,000 lines), and
-up to 100 prompts per profile for Ctrl-P/Ctrl-N. The file is written after
+Windows): the model context (64 messages), the typed display log (10,000
+entries; reasoning blocks restore collapsed and old string-only logs still
+load), and up to 100 prompts per profile for Ctrl-P/Ctrl-N. The file is written after
 every completed turn and once more on a clean exit, atomically (temp file +
 rename); a failed save only adds one `✖` line to the log. The key is the
 canonical workspace path only, so the same dialog continues across profiles and
@@ -467,7 +483,7 @@ src/
   lib.rs      public crate surface (module re-exports)
   app.rs      live TUI loop: select! over keys, agent completion and spinner;
               input editing, prompt history, log scroll, session autosave,
-              stale-result guard, Ctrl-C/T/L/U
+              stale-result guard, Ctrl-C/T/R/L/U
   agent.rs    R2/R3/R5: model/tool traits, multi-turn loop, 40 steps, 3 retries
   provider.rs R1: GigaChat OAuth, SSE streaming, function-call assembly,
               provider selection (build_model)
@@ -490,7 +506,7 @@ src/
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --all-targets          # 137 tests: 131 unit + 6 binary acceptance
+cargo test --all-targets          # 149 tests: 137 unit + 12 binary acceptance
 cargo build --release
 ```
 

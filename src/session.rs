@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::Message;
+use crate::tui::LogEntry;
 use tokio_util::sync::CancellationToken;
 
 /// Предел истории диалога (R2/R7): старые ходы отбрасываются, новые остаются.
@@ -43,9 +44,9 @@ pub struct SavedSession {
     /// Контекст модели (ограничен `MAX_HISTORY_MESSAGES`).
     #[serde(default)]
     pub messages: Vec<Message>,
-    /// Строки лога TUI.
+    /// Записи лога TUI (строки старого формата читаются как `Legacy`).
     #[serde(default)]
-    pub log: Vec<String>,
+    pub log: Vec<LogEntry>,
     /// История промптов по профилям (`Ctrl-P` / `Ctrl-N`).
     #[serde(default)]
     pub prompts: BTreeMap<String, Vec<String>>,
@@ -315,7 +316,10 @@ mod tests {
             profile: String::new(),
             model: "GigaChat-Pro".to_string(),
             messages: vec![msg("user", "hi"), msg("assistant", "hello")],
-            log: vec!["▸ hi".to_string(), "◯ hello".to_string()],
+            log: vec![
+                LogEntry::Legacy("▸ hi".to_string()),
+                LogEntry::Legacy("◯ hello".to_string()),
+            ],
             prompts,
         }
     }
@@ -329,6 +333,61 @@ mod tests {
             .await
             .expect("load");
         assert_eq!(loaded, saved);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn typed_log_round_trips_and_legacy_string_log_still_loads() {
+        let dir = temp_dir("session-typed-log");
+        let mut saved = snapshot();
+        saved.workspace = "C:\\work\\gamma".to_string();
+        saved.log = vec![
+            LogEntry::Plain("model: test".to_string()),
+            LogEntry::Prompt("hi".to_string()),
+            LogEntry::Reasoning("step one\nstep two".to_string()),
+            LogEntry::Preamble("let me read".to_string()),
+            LogEntry::ToolCall {
+                name: "read".to_string(),
+                arguments: r#"{"path":"a.txt"}"#.to_string(),
+            },
+            LogEntry::ToolResult {
+                content: "hello".to_string(),
+                is_error: false,
+            },
+            LogEntry::Answer("**bold** answer".to_string()),
+            LogEntry::Error("boom".to_string()),
+        ];
+        save_session(&dir, &saved).await.expect("save");
+        let loaded = load_session(&dir, Path::new(&saved.workspace))
+            .await
+            .expect("load");
+        assert_eq!(loaded, saved);
+
+        // Старый v1-файл со строками в log читается как Legacy.
+        let legacy_path = session_file(&dir, Path::new("C:\\work\\legacy"));
+        let legacy = serde_json::json!({
+            "version": SESSION_VERSION,
+            "workspace": "C:\\work\\legacy",
+            "profile": "",
+            "model": "GigaChat-Pro",
+            "messages": [],
+            "log": ["▸ hi", "◯ hello", "◇ Thinking (1 lines) ▸"],
+            "prompts": {}
+        });
+        tokio::fs::write(&legacy_path, legacy.to_string())
+            .await
+            .expect("write");
+        let loaded = load_session(&dir, Path::new("C:\\work\\legacy"))
+            .await
+            .expect("legacy load");
+        assert_eq!(
+            loaded.log,
+            vec![
+                LogEntry::Legacy("▸ hi".to_string()),
+                LogEntry::Legacy("◯ hello".to_string()),
+                LogEntry::Legacy("◇ Thinking (1 lines) ▸".to_string()),
+            ]
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

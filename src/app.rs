@@ -29,13 +29,13 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentError, Message};
+use crate::agent::{Agent, AgentError, AgentEvent, Message};
 use crate::config::Config;
 use crate::provider::build_model;
 use crate::session::{self, SavedSession, Session, SESSION_SEPARATOR, SESSION_VERSION};
 use crate::tools::Tools;
 use crate::tui;
-use crate::tui::FAICODE_BANNER;
+use crate::tui::{FAICODE_BANNER, LogEntry};
 
 /// Кадры спиннера, пока идёт запрос.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -59,6 +59,10 @@ struct ConversationDone {
 /// Событие от агентского таска к циклу отрисовки. `id` — номер запроса,
 /// чтобы поздний результат отменённого/устаревшего прогона не попал в UI.
 enum AppEvent {
+    Progress {
+        id: u64,
+        event: AgentEvent,
+    },
     AgentDone {
         id: u64,
         result: Result<ConversationDone, String>,
@@ -68,17 +72,52 @@ enum AppEvent {
 /// Прогнать один агентский запрос (R2/R3/R5 поверх R1 с инструментами R6 и
 /// песочницей R4) с историей диалога. Чистая async-функция: только async шаги,
 /// без блокирующего IO. Отмена через `token` — чистый выход, не зависание.
+#[cfg(test)]
 async fn run_agent_request(
     config: &Config,
     prompt: &str,
     history: Vec<Message>,
     token: &CancellationToken,
 ) -> Result<ConversationDone, String> {
+    run_agent_request_with_events(config, prompt, history, token, None).await
+}
+
+/// Как [`run_agent_request`], но с живым потоком display-only событий R13.
+/// Пересылка событий завершается до возврата, поэтому `AgentDone` в TUI
+/// приходит после всех `Progress` строго в порядке генерации.
+async fn run_agent_request_with_events(
+    config: &Config,
+    prompt: &str,
+    history: Vec<Message>,
+    token: &CancellationToken,
+    progress: Option<(UnboundedSender<AppEvent>, u64)>,
+) -> Result<ConversationDone, String> {
     let model = build_model(config).map_err(|e| format!("provider: {e}"))?;
     let tools = Tools::new(config.workspace.clone()).tools();
-    let agent = Agent::new(model, tools);
+    let mut agent = Agent::new(model, tools);
+    let forward = if let Some((app_tx, id)) = progress {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        agent = agent.with_events(event_tx);
+        Some(tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                if app_tx
+                    .send(AppEvent::Progress { id, event })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }))
+    } else {
+        None
+    };
     let mut messages = history;
-    match agent.run_conversation(&mut messages, prompt, token).await {
+    let result = agent.run_conversation(&mut messages, prompt, token).await;
+    drop(agent);
+    if let Some(handle) = forward {
+        let _ = handle.await;
+    }
+    match result {
         Ok(text) => Ok(ConversationDone {
             text,
             history: messages,
@@ -90,7 +129,9 @@ async fn run_agent_request(
 
 /// Состояние TUI: лог, ввод, статус, текущий запрос и история диалога.
 struct UiState {
-    log: Vec<String>,
+    log: Vec<LogEntry>,
+    /// Индекс раскрытого reasoning-блока (только один; не сохраняется).
+    expanded_reasoning: Option<usize>,
     input: String,
     /// Позиция курсора ввода в символах (не байтах), 0..=длина.
     cursor: usize,
@@ -126,14 +167,18 @@ struct UiState {
 
 impl UiState {
     fn new(config: &Config) -> Self {
-        let mut log: Vec<String> = FAICODE_BANNER.iter().map(|s| (*s).to_string()).collect();
-        log.push(format!(
+        let mut log: Vec<LogEntry> = FAICODE_BANNER
+            .iter()
+            .map(|s| LogEntry::Plain((*s).to_string()))
+            .collect();
+        log.push(LogEntry::Plain(format!(
             "model: {} · workspace: {}",
             config.model,
             config.workspace.display()
-        ));
+        )));
         Self {
             log,
+            expanded_reasoning: None,
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
@@ -280,15 +325,21 @@ impl UiState {
         }
     }
 
-    /// Дописать строку в лог. Если лог прокручен вверх, позиция сохраняется:
-    /// новая строка не утаскивает вид к концу. Старые строки сверх лимита
-    /// отбрасываются вместе с их визуальной высотой.
+    /// Дописать строку-легаси в лог (совместимость и тесты).
+    #[cfg(test)]
     fn log_push(&mut self, line: String) {
+        self.push_entry(LogEntry::Legacy(line));
+    }
+
+    /// Дописать типизированную запись в лог. Если лог прокручен вверх,
+    /// позиция сохраняется: новая запись не утаскивает вид к концу. Записи
+    /// сверх лимита отбрасываются вместе с их визуальной высотой.
+    fn push_entry(&mut self, entry: LogEntry) {
         if self.scroll > 0 {
-            let added = tui::wrap_log_line(&line, self.log_width).len();
+            let added = tui::entry_visual_line_count(&entry, false, self.log_width);
             self.scroll = self.scroll.saturating_add(added);
         }
-        self.log.push(line);
+        self.log.push(entry);
         self.trim_log();
     }
 
@@ -297,20 +348,77 @@ impl UiState {
             return;
         }
         let excess = self.log.len() - MAX_LOG_LINES;
-        let removed: Vec<String> = self.log.drain(..excess).collect();
+        let previous_expanded = self.expanded_reasoning;
+        let mut dropped = 0usize;
+        for (idx, entry) in self.log.iter().enumerate().take(excess) {
+            if self.scroll > 0 {
+                dropped = dropped.saturating_add(tui::entry_visual_line_count(
+                    entry,
+                    previous_expanded == Some(idx),
+                    self.log_width,
+                ));
+            }
+        }
+        self.log.drain(..excess);
+        self.expanded_reasoning = previous_expanded.and_then(|idx| {
+            if idx >= excess {
+                Some(idx - excess)
+            } else {
+                None
+            }
+        });
         if self.scroll > 0 {
-            let dropped: usize = removed
-                .iter()
-                .map(|line| tui::wrap_log_line(line, self.log_width).len())
-                .sum();
             self.scroll = self.scroll.saturating_sub(dropped);
         }
     }
 
     /// Предел прокрутки: насколько визуальных строк лога выше окна.
     fn max_scroll(&self) -> usize {
-        let total = tui::visual_line_count(&self.log, self.log_width);
+        let total =
+            tui::entries_visual_line_count(&self.log, self.expanded_reasoning, self.log_width);
         total.saturating_sub(self.log_page)
+    }
+
+    /// Ctrl-R: свернуть/развернуть самый новый Thinking-блок (R13).
+    fn toggle_latest_reasoning(&mut self) {
+        let Some(idx) = self
+            .log
+            .iter()
+            .rposition(|entry| matches!(entry, LogEntry::Reasoning(_)))
+        else {
+            return;
+        };
+        let previous = self.expanded_reasoning;
+        let mut delta: isize = 0;
+        if let Some(prev_idx) = previous {
+            if let Some(entry) = self.log.get(prev_idx) {
+                let expanded =
+                    tui::entry_visual_line_count(entry, true, self.log_width) as isize;
+                let collapsed =
+                    tui::entry_visual_line_count(entry, false, self.log_width) as isize;
+                delta -= expanded - collapsed;
+            }
+        }
+        if previous == Some(idx) {
+            self.expanded_reasoning = None;
+        } else {
+            if let Some(entry) = self.log.get(idx) {
+                let expanded =
+                    tui::entry_visual_line_count(entry, true, self.log_width) as isize;
+                let collapsed =
+                    tui::entry_visual_line_count(entry, false, self.log_width) as isize;
+                delta += expanded - collapsed;
+            }
+            self.expanded_reasoning = Some(idx);
+        }
+        if self.scroll > 0 {
+            if delta > 0 {
+                self.scroll = self.scroll.saturating_add(delta as usize);
+            } else if delta < 0 {
+                self.scroll = self.scroll.saturating_sub((-delta) as usize);
+            }
+        }
+        self.clamp_scroll();
     }
 
     fn clamp_scroll(&mut self) {
@@ -332,7 +440,7 @@ impl UiState {
         if prompt.is_empty() || self.running {
             return false;
         }
-        self.log_push(format!("▸ {prompt}"));
+        self.push_entry(LogEntry::Prompt(prompt.to_string()));
         self.record_prompt(prompt);
         self.status = "request to model…".to_string();
         self.running = true;
@@ -349,10 +457,49 @@ impl UiState {
         let config = config.clone();
         let prompt = prompt.to_string();
         let tx = tx.clone();
+        let progress_tx = tx.clone();
         tokio::spawn(async move {
-            let result = run_agent_request(&config, &prompt, history, &token).await;
+            let result = run_agent_request_with_events(
+                &config,
+                &prompt,
+                history,
+                &token,
+                Some((progress_tx, id)),
+            )
+            .await;
             let _ = tx.send(AppEvent::AgentDone { id, result });
         });
+        true
+    }
+
+    /// Применить display-only событие прогресса агента (R13). События
+    /// устаревшего/отменённого прогона игнорируются.
+    fn apply_progress(&mut self, id: u64, event: AgentEvent) -> bool {
+        if self.active_run != Some(id) {
+            return false;
+        }
+        match event {
+            AgentEvent::Reasoning(text) => {
+                if text.is_empty() {
+                    return false;
+                }
+                self.push_entry(LogEntry::Reasoning(text));
+            }
+            AgentEvent::Preamble(text) => {
+                if text.is_empty() {
+                    return false;
+                }
+                self.push_entry(LogEntry::Preamble(text));
+            }
+            AgentEvent::ToolCallStarted { name, arguments } => {
+                self.status = format!("running {name}…");
+                self.push_entry(LogEntry::ToolCall { name, arguments });
+            }
+            AgentEvent::ToolResult { content, is_error, .. } => {
+                self.push_entry(LogEntry::ToolResult { content, is_error });
+                self.status = "request to model…".to_string();
+            }
+        }
         true
     }
 
@@ -365,6 +512,7 @@ impl UiState {
         self.running = false;
         self.active_run = None;
         self.started = None;
+        self.push_entry(LogEntry::Error("cancelled".to_string()));
         self.status = "cancelled".to_string();
     }
 
@@ -380,21 +528,19 @@ impl UiState {
         match result {
             Ok(done) => {
                 if done.text.trim().is_empty() {
-                    self.log_push("◯ (empty response)".to_string());
+                    self.push_entry(LogEntry::Answer("(empty response)".to_string()));
                 } else {
-                    for line in done.text.lines() {
-                        self.log_push(format!("◯ {line}"));
-                    }
+                    self.push_entry(LogEntry::Answer(done.text));
                 }
                 self.session.replace(done.history);
                 self.status = format!("done · {} messages in history", self.session.len());
             }
             Err(msg) if msg == "cancelled" => {
-                self.log_push("✖ cancelled".to_string());
+                self.push_entry(LogEntry::Error("cancelled".to_string()));
                 self.status = "cancelled".to_string();
             }
             Err(msg) => {
-                self.log_push(format!("✖ {msg}"));
+                self.push_entry(LogEntry::Error(msg));
                 self.status = "error".to_string();
             }
         }
@@ -420,8 +566,12 @@ impl UiState {
     /// Вернуть баннер (Ctrl-L после очистки лога) и режим follow.
     fn reset_log(&mut self) {
         self.log.clear();
-        self.log
-            .extend(FAICODE_BANNER.iter().map(|s| (*s).to_string()));
+        self.log.extend(
+            FAICODE_BANNER
+                .iter()
+                .map(|s| LogEntry::Plain((*s).to_string())),
+        );
+        self.expanded_reasoning = None;
         self.scroll = 0;
     }
 
@@ -450,24 +600,25 @@ impl UiState {
             .cloned()
             .unwrap_or_default();
         self.session = Session::restore(saved.messages);
+        self.expanded_reasoning = None;
 
         if !saved.log.is_empty() {
             self.log = saved.log;
-            self.log_push(SESSION_SEPARATOR.to_string());
+            self.push_entry(LogEntry::Plain(SESSION_SEPARATOR.to_string()));
         }
         if saved.profile != self.profile {
-            self.log_push(format!(
+            self.push_entry(LogEntry::Plain(format!(
                 "session: {} messages · saved with profile \"{}\" · active \"{}\"",
                 self.session.len(),
                 saved.profile,
                 self.profile
-            ));
-            self.log_push(format!("── profile: {} ──", self.profile));
+            )));
+            self.push_entry(LogEntry::Plain(format!("── profile: {} ──", self.profile)));
         } else if saved.model != self.model {
-            self.log_push(format!(
+            self.push_entry(LogEntry::Plain(format!(
                 "note: session saved with model {} · now {}",
                 saved.model, self.model
-            ));
+            )));
         }
         self.status = format!("restored · {} messages", self.session.len());
     }
@@ -482,7 +633,7 @@ fn idle_status(config: &Config) -> String {
         format!("{} · ", config.profile)
     };
     format!(
-        "ready · {profile}{} · {} · {} · Ctrl-T theme · Ctrl-L clear · Esc exit",
+        "ready · {profile}{} · {} · {} · Ctrl-T theme · Ctrl-R thinking · Ctrl-L clear · Esc exit",
         config.provider,
         config.model,
         config.workspace.display()
@@ -516,6 +667,10 @@ fn handle_key(
         KeyCode::Char('l') if ctrl => {
             state.reset_log();
             state.status = "log cleared".to_string();
+            false
+        }
+        KeyCode::Char('r') if ctrl => {
+            state.toggle_latest_reasoning();
             false
         }
         KeyCode::Char('u') if ctrl => {
@@ -671,15 +826,24 @@ pub async fn run_app(
                     None => break,            // поток событий завершился
                 }
             }
-            Some(done) = agent_rx.recv() => {
-                match done {
-                    AppEvent::AgentDone { id, result } => state.finish(id, result),
-                }
-                redraw = true;
-                // Каждый завершённый ход сразу попадает на диск.
-                if let Some(dir) = &session_dir {
-                    if let Err(e) = session::save_session(dir, &state.snapshot()).await {
-                        state.log_push(format!("✖ session save failed: {e}"));
+            Some(event) = agent_rx.recv() => {
+                match event {
+                    AppEvent::Progress { id, event } => {
+                        if state.apply_progress(id, event) {
+                            redraw = true;
+                        }
+                    }
+                    AppEvent::AgentDone { id, result } => {
+                        state.finish(id, result);
+                        redraw = true;
+                        // Каждый завершённый ход сразу попадает на диск.
+                        if let Some(dir) = &session_dir {
+                            if let Err(e) = session::save_session(dir, &state.snapshot()).await {
+                                state.push_entry(LogEntry::Error(format!(
+                                    "session save failed: {e}"
+                                )));
+                            }
+                        }
                     }
                 }
             }
@@ -706,11 +870,12 @@ pub async fn run_app(
         let status_line = state.status_line();
         if rat_terminal
             .draw(|frame| {
-                tui::draw(
+                tui::draw_entries(
                     frame,
                     &zones,
                     &theme,
                     &state.log,
+                    state.expanded_reasoning,
                     &state.input,
                     state.cursor,
                     state.scroll,
@@ -735,6 +900,31 @@ pub async fn run_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry_text(entry: &LogEntry) -> String {
+        match entry {
+            LogEntry::Legacy(text)
+            | LogEntry::Plain(text)
+            | LogEntry::Prompt(text)
+            | LogEntry::Answer(text)
+            | LogEntry::Preamble(text)
+            | LogEntry::Reasoning(text)
+            | LogEntry::Error(text) => text.clone(),
+            LogEntry::ToolCall { name, arguments } => format!("{name} {arguments}"),
+            LogEntry::ToolResult { content, is_error } => {
+                format!("{} {content}", if *is_error { "error" } else { "ok" })
+            }
+        }
+    }
+
+    fn log_text(state: &UiState) -> String {
+        state
+            .log
+            .iter()
+            .map(entry_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     #[test]
     fn app_event_is_send() {
@@ -791,7 +981,103 @@ mod tests {
         assert!(state.running, "old id must not finish the new run");
         state.finish(new_id, Err("boom".to_string()));
         assert!(!state.running);
-        assert!(state.log.iter().any(|l| l.contains("boom")));
+        assert!(log_text(&state).contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn progress_events_append_entries_and_update_status() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(state.submit("hi", &cfg, &tx));
+        let id = state.active_run.expect("active run");
+
+        assert!(state.apply_progress(
+            id,
+            AgentEvent::Reasoning("step one\nstep two".to_string())
+        ));
+        assert!(state.apply_progress(id, AgentEvent::Preamble("**reading** now".to_string())));
+        assert!(state.apply_progress(
+            id,
+            AgentEvent::ToolCallStarted {
+                name: "read".to_string(),
+                arguments: r#"{"path":"a.txt"}"#.to_string(),
+            }
+        ));
+        assert_eq!(state.status, "running read…");
+        assert!(state.apply_progress(
+            id,
+            AgentEvent::ToolResult {
+                name: "read".to_string(),
+                content: "hello".to_string(),
+                is_error: false,
+            }
+        ));
+        assert_eq!(state.status, "request to model…");
+
+        assert!(state
+            .log
+            .iter()
+            .any(|e| matches!(e, LogEntry::Reasoning(t) if t == "step one\nstep two")));
+        assert!(state
+            .log
+            .iter()
+            .any(|e| matches!(e, LogEntry::Preamble(t) if t == "**reading** now")));
+        assert!(state.log.iter().any(
+            |e| matches!(e, LogEntry::ToolCall { name, arguments } if name == "read" && arguments == r#"{"path":"a.txt"}"#)
+        ));
+        assert!(state.log.iter().any(
+            |e| matches!(e, LogEntry::ToolResult { content, is_error: false } if content == "hello")
+        ));
+        assert!(matches!(state.log.first(), Some(LogEntry::Plain(_))));
+    }
+
+    #[tokio::test]
+    async fn stale_progress_events_are_ignored_and_cancel_is_logged() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(state.submit("hi", &cfg, &tx));
+        let id = state.active_run.expect("active run");
+        state.cancel();
+        assert!(log_text(&state).contains("cancelled"));
+        let before = state.log.len();
+        assert!(!state.apply_progress(id, AgentEvent::Reasoning("late".to_string())));
+        assert_eq!(state.log.len(), before);
+    }
+
+    #[test]
+    fn ctrl_r_toggles_newest_reasoning_and_restore_starts_collapsed() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        state.log.clear();
+        state.log_width = 20;
+        state.log_page = 10;
+        state.push_entry(LogEntry::Reasoning("old".to_string()));
+        state.push_entry(LogEntry::Reasoning("c\nd\ne".to_string()));
+        assert_eq!(state.expanded_reasoning, None);
+        let collapsed = tui::entries_visual_line_count(&state.log, None, 20);
+
+        press(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(state.expanded_reasoning, Some(1));
+        assert!(
+            tui::entries_visual_line_count(&state.log, state.expanded_reasoning, 20) > collapsed
+        );
+
+        // Повторный Ctrl-R сворачивает самый новый блок.
+        press(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(state.expanded_reasoning, None);
+
+        press(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(state.expanded_reasoning, Some(1));
+        let saved = state.snapshot();
+        let mut restored = UiState::new(&cfg);
+        restored.restore(saved);
+        assert_eq!(restored.expanded_reasoning, None);
+        assert!(restored
+            .log
+            .iter()
+            .any(|e| matches!(e, LogEntry::Reasoning(t) if t == "c\nd\ne")));
     }
 
     #[test]
@@ -964,7 +1250,7 @@ mod tests {
         let mut state = state_with_log(10);
         state.scroll = 3;
         let top = |state: &UiState| {
-            tui::visual_line_count(&state.log, state.log_width)
+            tui::entries_visual_line_count(&state.log, state.expanded_reasoning, state.log_width)
                 .saturating_sub(state.log_page)
                 .saturating_sub(state.scroll)
         };
@@ -982,11 +1268,11 @@ mod tests {
             state.log_push(format!("l{i}"));
         }
         assert_eq!(state.log.len(), MAX_LOG_LINES);
-        assert_eq!(state.log.first().map(String::as_str), Some("l5"));
-        assert_eq!(
-            state.log.last().map(String::as_str),
-            Some(format!("l{}", MAX_LOG_LINES + 4).as_str())
-        );
+        assert!(matches!(state.log.first(), Some(LogEntry::Legacy(t)) if t == "l5"));
+        assert!(matches!(
+            state.log.last(),
+            Some(LogEntry::Legacy(t)) if t == &format!("l{}", MAX_LOG_LINES + 4)
+        ));
     }
 
     #[test]
@@ -1012,8 +1298,14 @@ mod tests {
         restored.restore(saved);
         assert_eq!(restored.session.len(), 2);
         assert_eq!(restored.history, vec!["hi".to_string()]);
-        assert!(restored.log.iter().any(|line| line == SESSION_SEPARATOR));
-        assert!(restored.log.iter().any(|line| line == "▸ hi"));
+        assert!(restored
+            .log
+            .iter()
+            .any(|line| matches!(line, LogEntry::Plain(t) if t == SESSION_SEPARATOR)));
+        assert!(restored
+            .log
+            .iter()
+            .any(|line| matches!(line, LogEntry::Legacy(t) if t == "▸ hi")));
         assert!(restored.status.contains("restored"));
     }
 
@@ -1032,7 +1324,7 @@ mod tests {
         state.profile = "work".to_string();
         state.model = "gpt-4o".to_string();
         state.restore(saved);
-        let log = state.log.join("\n");
+        let log = log_text(&state);
         assert!(log.contains("saved with profile \"local\""));
         assert!(log.contains("── profile: work ──"));
         assert!(!log.contains("note: session saved with model"));
@@ -1051,7 +1343,7 @@ mod tests {
         state.log.clear();
         state.model = "gpt-4o".to_string();
         state.restore(saved);
-        let log = state.log.join("\n");
+        let log = log_text(&state);
         assert!(log.contains("note: session saved with model llama3"));
         assert!(!log.contains("saved with profile"));
     }
@@ -1061,7 +1353,7 @@ mod tests {
         let cfg = Config::default();
         let mut state = UiState::new(&cfg);
         let (tx, _rx) = mpsc::unbounded_channel();
-        state.log.push("noise".to_string());
+        state.log.push(LogEntry::Legacy("noise".to_string()));
         assert!(!handle_key(
             &KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
             &mut state,
@@ -1070,7 +1362,10 @@ mod tests {
             &tx,
         ));
         assert_eq!(state.log.len(), FAICODE_BANNER.len());
-        assert!(!state.log.iter().any(|l| l == "noise"));
+        assert!(!state
+            .log
+            .iter()
+            .any(|l| matches!(l, LogEntry::Legacy(t) if t == "noise")));
     }
 
     #[test]
