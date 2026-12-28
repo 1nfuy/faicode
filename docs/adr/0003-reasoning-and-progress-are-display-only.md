@@ -1,0 +1,3 @@
+# Reasoning and agent progress are display-only
+
+Reasoning (provider `reasoning_content` / `reasoning`), assistant preambles returned alongside tool calls, and agent progress events (tool call started, tool result) are shown to the human in the TUI log but are never stored in the model conversation history or replayed to providers. We chose this over persisting them in history because reasoning-replaying endpoints reject or ignore reasoning, and leaving history untouched preserves the existing message shape (`assistant` tool-call messages serialize `Vec<ToolCall>`, `tool` messages serialize `ToolResult`) across both providers and the saved session. The TUI log persists its own display copy of these entries, but that copy is not model context.

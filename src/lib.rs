@@ -17,15 +17,16 @@ pub mod tui;
 /// Core TUI types (R7) at the crate root — a convenient entry point for tests
 /// and headless code.
 pub use tui::{
-    check_cancel, check_cancellation, ctrl_c_cancels, dark_theme, draw, handle_ctrl_c,
-    handle_event, input_cursor, input_window, is_ctrl_c, layout, on_ctrl_c, parse_color,
-    restore_on_ctrl_c, restore_terminal, rounded, rounded_glyphs, run, split,
-    split_log_status_input, terminal, theme, three_zones, visual_line_count, wrap_log_line,
-    zone_block, zone_inner, zone_rect, zones, zones_array, BorderSet, Color, Constraint, Direction,
-    Event, Frame, KeyCode, KeyEventKind, KeyModifiers, Layout, Line, Margin, Modifier, Paragraph,
-    Rect, Span, Style, Terminal as TuiTerminal, Text, Theme, Wrap, Zone, Zones, BORDER_KIND,
-    INPUT_PLACEHOLDER, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, ROUNDED, ROUNDED_BORDERS,
-    ROUNDED_GLYPHS, ZONE_BORDERED_HEIGHT,
+    check_cancel, check_cancellation, ctrl_c_cancels, dark_theme, draw, draw_entries,
+    entries_visual_line_count, entry_visual_line_count, handle_ctrl_c, handle_event, input_cursor,
+    input_window, is_ctrl_c, layout, on_ctrl_c, parse_color, restore_on_ctrl_c, restore_terminal,
+    rounded, rounded_glyphs, run, split, split_log_status_input, terminal, theme, three_zones,
+    visual_line_count, wrap_log_line, zone_block, zone_inner, zone_rect, zones, zones_array,
+    BorderSet, Color, Constraint, Direction, Event, Frame, KeyCode, KeyEventKind, KeyModifiers,
+    Layout, Line, LogEntry, Margin, Modifier, Paragraph, Rect, Span, Style,
+    Terminal as TuiTerminal, Text, Theme, Wrap, Zone, Zones, BORDER_KIND, INPUT_PLACEHOLDER,
+    MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, ROUNDED, ROUNDED_BORDERS, ROUNDED_GLYPHS,
+    ZONE_BORDERED_HEIGHT,
 };
 
 /// Core tools types (R4/R6) at the crate root — a convenient entry point for
@@ -40,8 +41,8 @@ pub use tools::{
 /// Agent loop and its public types (R2/R3/R5) — a convenient entry point for
 /// tests and headless code (R8).
 pub use agent::{
-    Agent, AgentError, Message, Model, StepResponse, ToolCall, ToolResult, MAX_AGENT_STEPS,
-    MAX_ARGUMENT_RETRIES,
+    Agent, AgentError, AgentEvent, Message, Model, StepOutput, StepResponse, ToolCall, ToolResult,
+    MAX_AGENT_STEPS, MAX_ARGUMENT_RETRIES,
 };
 
 /// Headless mode (R8): `run_headless` drives the loop and returns a JSON line

@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Message, Model, StepResponse, ToolCall, ToolResult};
+use crate::agent::{Message, Model, StepOutput, StepResponse, ToolCall, ToolResult};
 use crate::provider::{function_specs, uuid_like};
 
 /// Ошибки OpenAI-совместимого провайдера.
@@ -137,12 +137,12 @@ impl OpenAiProvider {
         request.json(body)
     }
 
-    /// Один шаг агента: стрим -> текст или вызовы тулов.
+    /// Один шаг агента: стрим -> текст, reasoning, preamble и вызовы тулов.
     async fn step_inner(
         &self,
         messages: &[Message],
         token: &CancellationToken,
-    ) -> Result<StepResponse> {
+    ) -> Result<StepOutput> {
         if token.is_cancelled() {
             return Err(OpenAiError::Cancelled);
         }
@@ -180,6 +180,7 @@ impl OpenAiProvider {
         }
 
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut calls: BTreeMap<usize, CallAccumulator> = BTreeMap::new();
         let mut legacy: Option<CallAccumulator> = None;
         let mut buffer: Vec<u8> = Vec::new();
@@ -197,9 +198,9 @@ impl OpenAiProvider {
                 let raw = &line[..line.len().saturating_sub(1)];
                 let raw = String::from_utf8_lossy(raw);
                 let raw = raw.trim_end_matches('\r');
-                match handle_sse_line(raw, &mut text, &mut calls, &mut legacy)? {
+                match handle_sse_line(raw, &mut text, &mut reasoning, &mut calls, &mut legacy)? {
                     SseLine::Continue => {}
-                    SseLine::Done => return Ok(finish(text, calls, legacy)),
+                    SseLine::Done => return Ok(finish(text, reasoning, calls, legacy)),
                 }
             }
         }
@@ -207,11 +208,13 @@ impl OpenAiProvider {
         if !buffer.is_empty() {
             let raw = String::from_utf8_lossy(&buffer);
             let raw = raw.trim_end_matches('\r');
-            if let SseLine::Done = handle_sse_line(raw, &mut text, &mut calls, &mut legacy)? {
-                return Ok(finish(text, calls, legacy));
+            if let SseLine::Done =
+                handle_sse_line(raw, &mut text, &mut reasoning, &mut calls, &mut legacy)?
+            {
+                return Ok(finish(text, reasoning, calls, legacy));
             }
         }
-        Ok(finish(text, calls, legacy))
+        Ok(finish(text, reasoning, calls, legacy))
     }
 }
 
@@ -222,6 +225,14 @@ impl Model for OpenAiProvider {
         messages: &[Message],
         token: &CancellationToken,
     ) -> anyhow::Result<StepResponse> {
+        Ok(self.step_with_output(messages, token).await?.response)
+    }
+
+    async fn step_with_output(
+        &self,
+        messages: &[Message],
+        token: &CancellationToken,
+    ) -> anyhow::Result<StepOutput> {
         self.step_inner(messages, token)
             .await
             .map_err(|e| anyhow::anyhow!("provider: {e}"))
@@ -262,6 +273,10 @@ struct SseDelta {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
     tool_calls: Vec<SseToolCall>,
     /// Устаревший, но встречающийся у совместимых серверов формат.
     #[serde(default)]
@@ -286,10 +301,11 @@ struct SseFunction {
     arguments: Option<String>,
 }
 
-/// Разобрать одну строку SSE и накопить текст/вызовы.
+/// Разобрать одну строку SSE и накопить текст/reasoning/вызовы.
 fn handle_sse_line(
     line: &str,
     text: &mut String,
+    reasoning: &mut String,
     calls: &mut BTreeMap<usize, CallAccumulator>,
     legacy: &mut Option<CallAccumulator>,
 ) -> Result<SseLine> {
@@ -315,6 +331,12 @@ fn handle_sse_line(
     let Some(delta) = event.choices.into_iter().next().and_then(|c| c.delta) else {
         return Ok(SseLine::Continue);
     };
+    if let Some(reasoning_content) = delta.reasoning_content {
+        reasoning.push_str(&reasoning_content);
+    }
+    if let Some(reasoning_delta) = delta.reasoning {
+        reasoning.push_str(&reasoning_delta);
+    }
     if let Some(content) = delta.content {
         if !content.is_empty() {
             text.push_str(&content);
@@ -354,9 +376,10 @@ fn apply_function_delta(accumulator: &mut CallAccumulator, function: SseFunction
 /// Собрать итог шага из накопленного.
 fn finish(
     text: String,
+    reasoning: String,
     calls: BTreeMap<usize, CallAccumulator>,
     legacy: Option<CallAccumulator>,
-) -> StepResponse {
+) -> StepOutput {
     let mut out = Vec::new();
     for (index, accumulator) in calls {
         if let Some(name) = accumulator.name {
@@ -377,9 +400,18 @@ fn finish(
         }
     }
     if out.is_empty() {
-        StepResponse::Text(text)
+        StepOutput {
+            response: StepResponse::Text(text),
+            reasoning,
+            preamble: String::new(),
+        }
     } else {
-        StepResponse::ToolCalls(out)
+        // ADR 0003: content рядом с tool_calls — display-only preamble.
+        StepOutput {
+            response: StepResponse::ToolCalls(out),
+            reasoning,
+            preamble: text,
+        }
     }
 }
 
@@ -393,7 +425,7 @@ fn arguments_or_empty(arguments: String) -> String {
 
 /// Разобрать нестриминговый ответ chat/completions (сервер проигнорировал
 /// `stream: true`).
-fn parse_completion_body(body: &str) -> Result<StepResponse> {
+fn parse_completion_body(body: &str) -> Result<StepOutput> {
     #[derive(Deserialize)]
     struct Completion {
         #[serde(default)]
@@ -411,6 +443,10 @@ fn parse_completion_body(body: &str) -> Result<StepResponse> {
         #[serde(default)]
         content: Option<String>,
         #[serde(default)]
+        reasoning_content: Option<String>,
+        #[serde(default)]
+        reasoning: Option<String>,
+        #[serde(default)]
         tool_calls: Vec<SseToolCall>,
         #[serde(default)]
         function_call: Option<SseFunction>,
@@ -427,8 +463,19 @@ fn parse_completion_body(body: &str) -> Result<StepResponse> {
         .next()
         .and_then(|choice| choice.message)
     else {
-        return Ok(StepResponse::Text(String::new()));
+        return Ok(StepOutput {
+            response: StepResponse::Text(String::new()),
+            reasoning: String::new(),
+            preamble: String::new(),
+        });
     };
+    let mut reasoning = String::new();
+    if let Some(part) = message.reasoning_content {
+        reasoning.push_str(&part);
+    }
+    if let Some(part) = message.reasoning {
+        reasoning.push_str(&part);
+    }
     let mut calls = BTreeMap::new();
     for (position, call) in message.tool_calls.into_iter().enumerate() {
         let index = call.index.unwrap_or(position);
@@ -446,7 +493,12 @@ fn parse_completion_body(body: &str) -> Result<StepResponse> {
         apply_function_delta(&mut accumulator, function);
         accumulator
     });
-    Ok(finish(message.content.unwrap_or_default(), calls, legacy))
+    Ok(finish(
+        message.content.unwrap_or_default(),
+        reasoning,
+        calls,
+        legacy,
+    ))
 }
 
 /// Базовый URL -> полный путь chat/completions. Полный путь (…/chat/
@@ -608,6 +660,7 @@ mod tests {
     #[test]
     fn streamed_tool_calls_accumulate_by_index() {
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut calls = BTreeMap::new();
         let mut legacy = None;
         let lines = [
@@ -617,11 +670,11 @@ mod tests {
         for line in lines {
             let data = format!("data: {line}");
             assert!(matches!(
-                handle_sse_line(&data, &mut text, &mut calls, &mut legacy),
+                handle_sse_line(&data, &mut text, &mut reasoning, &mut calls, &mut legacy),
                 Ok(SseLine::Continue)
             ));
         }
-        match finish(text, calls, legacy) {
+        match finish(text, reasoning, calls, legacy).response {
             StepResponse::ToolCalls(calls) => {
                 assert_eq!(calls.len(), 2);
                 assert_eq!(calls[0].id, "call_a");
@@ -638,15 +691,16 @@ mod tests {
     #[test]
     fn legacy_function_call_and_text_are_supported() {
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut calls = BTreeMap::new();
         let mut legacy = None;
         let line = r#"{"choices":[{"delta":{"function_call":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}}]}"#;
         let line = format!("data: {line}");
         assert!(matches!(
-            handle_sse_line(&line, &mut text, &mut calls, &mut legacy),
+            handle_sse_line(&line, &mut text, &mut reasoning, &mut calls, &mut legacy),
             Ok(SseLine::Continue)
         ));
-        match finish(text, calls, legacy) {
+        match finish(text, reasoning, calls, legacy).response {
             StepResponse::ToolCalls(calls) => {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].name, "bash");
@@ -656,6 +710,7 @@ mod tests {
         }
 
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut calls = BTreeMap::new();
         let mut legacy = None;
         for data in [
@@ -664,26 +719,50 @@ mod tests {
         ] {
             let line = format!("data: {data}");
             assert!(matches!(
-                handle_sse_line(&line, &mut text, &mut calls, &mut legacy),
+                handle_sse_line(&line, &mut text, &mut reasoning, &mut calls, &mut legacy),
                 Ok(SseLine::Continue)
             ));
         }
-        match finish(text, calls, legacy) {
+        match finish(text, reasoning, calls, legacy).response {
             StepResponse::Text(text) => assert_eq!(text, "Hello"),
             StepResponse::ToolCalls(calls) => panic!("unexpected calls: {calls:?}"),
         }
     }
 
     #[test]
+    fn streamed_reasoning_and_preamble_are_kept_display_only() {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut calls = BTreeMap::new();
+        let mut legacy = None;
+        for data in [
+            r#"{"choices":[{"delta":{"reasoning_content":"думаю "}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"ещё"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"сейчас прочитаю"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]}}]}"#,
+        ] {
+            let line = format!("data: {data}");
+            assert!(matches!(
+                handle_sse_line(&line, &mut text, &mut reasoning, &mut calls, &mut legacy),
+                Ok(SseLine::Continue)
+            ));
+        }
+        let output = finish(text, reasoning, calls, legacy);
+        assert_eq!(output.reasoning, "думаю ещё");
+        assert_eq!(output.preamble, "сейчас прочитаю");
+        assert!(matches!(output.response, StepResponse::ToolCalls(calls) if calls.len() == 1));
+    }
+
+    #[test]
     fn non_streaming_response_body_is_parsed() {
         let body = r#"{"choices":[{"message":{"role":"assistant","content":"plain answer"}}]}"#;
-        match parse_completion_body(body).expect("parsed") {
+        match parse_completion_body(body).expect("parsed").response {
             StepResponse::Text(text) => assert_eq!(text, "plain answer"),
             StepResponse::ToolCalls(calls) => panic!("unexpected calls: {calls:?}"),
         }
 
         let body = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.txt\"}"}}]}}]}"#;
-        match parse_completion_body(body).expect("parsed") {
+        match parse_completion_body(body).expect("parsed").response {
             StepResponse::ToolCalls(calls) => {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].id, "c1");
@@ -692,6 +771,12 @@ mod tests {
             }
             StepResponse::Text(text) => panic!("expected tool call, got text: {text}"),
         }
+
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"сейчас","reasoning_content":"думаю","tool_calls":[{"id":"c2","type":"function","function":{"name":"list","arguments":"{}"}}]}}]}"#;
+        let output = parse_completion_body(body).expect("parsed");
+        assert_eq!(output.reasoning, "думаю");
+        assert_eq!(output.preamble, "сейчас");
+        assert!(matches!(output.response, StepResponse::ToolCalls(calls) if calls.len() == 1));
 
         let err = parse_completion_body(r#"{"error":{"message":"no key"}}"#).unwrap_err();
         assert!(err.to_string().contains("no key"));

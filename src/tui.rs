@@ -29,6 +29,8 @@ use crossterm::terminal as cterm;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal as RatTerminal;
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::{Deserialize, Deserializer};
 use tokio_util::sync::CancellationToken;
 
 use crate::theme as fai_theme;
@@ -467,6 +469,572 @@ pub fn zone_inner(area: Rect) -> Rect {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Типизированный лог (R13): reasoning, вызовы тулов, Markdown.
+// ---------------------------------------------------------------------------
+
+/// Одна запись лога TUI.
+///
+/// `Legacy` — строка старого формата (v1 до типизированного лога): рисуется
+/// старым префиксным стилем без Markdown. Остальные варианты хранят сырой
+/// текст; Markdown разбирается во время отрисовки.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogEntry {
+    Legacy(String),
+    Plain(String),
+    Prompt(String),
+    Answer(String),
+    Preamble(String),
+    Reasoning(String),
+    ToolCall { name: String, arguments: String },
+    ToolResult { content: String, is_error: bool },
+    Error(String),
+}
+
+impl Serialize for LogEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if let LogEntry::Legacy(text) = self {
+            return serializer.serialize_str(text);
+        }
+        let mut map = serializer.serialize_map(None)?;
+        match self {
+            LogEntry::Plain(text) => {
+                map.serialize_entry("kind", "plain")?;
+                map.serialize_entry("text", text)?;
+            }
+            LogEntry::Prompt(text) => {
+                map.serialize_entry("kind", "prompt")?;
+                map.serialize_entry("text", text)?;
+            }
+            LogEntry::Answer(text) => {
+                map.serialize_entry("kind", "answer")?;
+                map.serialize_entry("text", text)?;
+            }
+            LogEntry::Preamble(text) => {
+                map.serialize_entry("kind", "preamble")?;
+                map.serialize_entry("text", text)?;
+            }
+            LogEntry::Reasoning(text) => {
+                map.serialize_entry("kind", "reasoning")?;
+                map.serialize_entry("text", text)?;
+            }
+            LogEntry::ToolCall { name, arguments } => {
+                map.serialize_entry("kind", "tool_call")?;
+                map.serialize_entry("name", name)?;
+                map.serialize_entry("arguments", arguments)?;
+            }
+            LogEntry::ToolResult { content, is_error } => {
+                map.serialize_entry("kind", "tool_result")?;
+                map.serialize_entry("content", content)?;
+                map.serialize_entry("is_error", is_error)?;
+            }
+            LogEntry::Error(text) => {
+                map.serialize_entry("kind", "error")?;
+                map.serialize_entry("text", text)?;
+            }
+            LogEntry::Legacy(_) => {}
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for LogEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(text) = value.as_str() {
+            return Ok(LogEntry::Legacy(text.to_string()));
+        }
+        let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let text = || {
+            value
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let field = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        match kind {
+            "plain" => Ok(LogEntry::Plain(text())),
+            "prompt" => Ok(LogEntry::Prompt(text())),
+            "answer" => Ok(LogEntry::Answer(text())),
+            "preamble" => Ok(LogEntry::Preamble(text())),
+            "reasoning" => Ok(LogEntry::Reasoning(text())),
+            "tool_call" => Ok(LogEntry::ToolCall {
+                name: field("name"),
+                arguments: field("arguments"),
+            }),
+            "tool_result" => Ok(LogEntry::ToolResult {
+                content: field("content"),
+                is_error: value
+                    .get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            }),
+            "error" => Ok(LogEntry::Error(text())),
+            other => Err(<D::Error as serde::de::Error>::custom(format!(
+                "unknown log entry kind: {other}"
+            ))),
+        }
+    }
+}
+
+/// Предел превью аргументов тула в строке лога (в символах).
+const TOOL_ARGS_PREVIEW_CHARS: usize = 200;
+/// Предел превью результата тула: строк и байт.
+const TOOL_RESULT_MAX_LINES: usize = 20;
+const TOOL_RESULT_MAX_BYTES: usize = 2048;
+
+fn base_style(theme: &Theme) -> Style {
+    Style::default().fg(theme.fg).bg(theme.bg)
+}
+
+fn flush_span(out: &mut Vec<Span<'static>>, buf: &mut String, style: Style) {
+    if !buf.is_empty() {
+        out.push(Span::styled(std::mem::take(buf), style));
+    }
+}
+
+fn find_single_marker(rest: &str, marker: char) -> Option<usize> {
+    for (idx, ch) in rest.char_indices() {
+        if ch != marker {
+            continue;
+        }
+        let next = rest[idx + ch.len_utf8()..].chars().next();
+        if next != Some(marker) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Разобрать инлайн-Markdown: `**bold**`, `*italic*` / `_italic_`,
+/// `` `code` ``, `~~strike~~`. Незакрытые маркеры остаются литералами.
+fn parse_inline(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(rel) = after.find("**") {
+                let inner = &after[..rel];
+                flush_span(&mut out, &mut buf, base);
+                out.extend(parse_inline(
+                    inner,
+                    base.add_modifier(Modifier::BOLD),
+                    theme,
+                ));
+                i += 2 + rel + 2;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("~~") {
+            if let Some(rel) = after.find("~~") {
+                let inner = &after[..rel];
+                flush_span(&mut out, &mut buf, base);
+                out.extend(parse_inline(
+                    inner,
+                    base.add_modifier(Modifier::CROSSED_OUT),
+                    theme,
+                ));
+                i += 2 + rel + 2;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix('`') {
+            if let Some(rel) = after.find('`') {
+                let inner = &after[..rel];
+                flush_span(&mut out, &mut buf, base);
+                out.push(Span::styled(
+                    inner.to_string(),
+                    base.fg(theme.emphasis).bg(theme.surface),
+                ));
+                i += 1 + rel + 1;
+                continue;
+            }
+        }
+        if rest.starts_with('*') && !rest.starts_with("**") {
+            if let Some(rel) = find_single_marker(&rest[1..], '*') {
+                let inner = &rest[1..1 + rel];
+                flush_span(&mut out, &mut buf, base);
+                out.extend(parse_inline(
+                    inner,
+                    base.add_modifier(Modifier::ITALIC),
+                    theme,
+                ));
+                i += 1 + rel + 1;
+                continue;
+            }
+        }
+        if rest.starts_with('_') && !rest.starts_with("__") {
+            if let Some(rel) = find_single_marker(&rest[1..], '_') {
+                let inner = &rest[1..1 + rel];
+                flush_span(&mut out, &mut buf, base);
+                out.extend(parse_inline(
+                    inner,
+                    base.add_modifier(Modifier::ITALIC),
+                    theme,
+                ));
+                i += 1 + rel + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            buf.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    flush_span(&mut out, &mut buf, base);
+    out
+}
+
+fn heading_text(line: &str) -> Option<&str> {
+    let hashes = line.chars().take_while(|ch| *ch == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = line.get(hashes..)?.strip_prefix(' ')?;
+    Some(rest.trim_start())
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, '-' | '*' | '_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == first {
+            count += 1;
+        } else if ch != ' ' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn bullet_rest(line: &str) -> Option<&str> {
+    line.strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+}
+
+fn numbered_rest(line: &str) -> Option<(&str, &str)> {
+    let digits = line.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = line.get(digits..)?.strip_prefix(". ")?;
+    Some((line.get(..digits)?, rest))
+}
+
+/// Отрисовать Markdown-подмножество в логические строки стилизованных спанов.
+fn render_markdown_lines(text: &str, base: Style, theme: &Theme) -> Vec<Vec<Span<'static>>> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            out.push(vec![Span::styled(
+                line.to_string(),
+                base.bg(theme.surface),
+            )]);
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let indent_len = line.len().saturating_sub(trimmed.len());
+        let indent = line.get(..indent_len).unwrap_or("");
+        if let Some(rest) = heading_text(trimmed) {
+            out.push(vec![Span::styled(
+                rest.to_string(),
+                base.fg(theme.accent).add_modifier(Modifier::BOLD),
+            )]);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            let content = rest.strip_prefix(' ').unwrap_or(rest);
+            let quote_style = base.fg(theme.muted);
+            let mut spans = vec![Span::styled(format!("{indent}│ "), quote_style)];
+            spans.extend(parse_inline(content, quote_style, theme));
+            out.push(spans);
+            continue;
+        }
+        if is_horizontal_rule(trimmed) {
+            out.push(parse_inline(line, base, theme));
+            continue;
+        }
+        if let Some(rest) = bullet_rest(trimmed) {
+            let mut spans = vec![Span::styled(format!("{indent}• "), base)];
+            spans.extend(parse_inline(rest, base, theme));
+            out.push(spans);
+            continue;
+        }
+        if let Some((prefix, rest)) = numbered_rest(trimmed) {
+            let mut spans = vec![Span::styled(format!("{indent}{prefix}. "), base)];
+            spans.extend(parse_inline(rest, base, theme));
+            out.push(spans);
+            continue;
+        }
+        if line.is_empty() {
+            out.push(Vec::new());
+            continue;
+        }
+        out.push(parse_inline(line, base, theme));
+    }
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    out
+}
+
+fn escape_args(arguments: &str) -> String {
+    arguments
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn tool_args_preview(arguments: &str) -> String {
+    let escaped = escape_args(arguments);
+    let mut chars = escaped.chars();
+    let mut out: String = chars.by_ref().take(TOOL_ARGS_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn tool_result_preview(content: &str) -> (Vec<String>, Option<usize>) {
+    let all_lines: Vec<&str> = content.lines().collect();
+    if all_lines.is_empty() {
+        return (vec![String::new()], None);
+    }
+    let mut shown: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut cut_by_bytes = false;
+    for (idx, line) in all_lines.iter().take(TOOL_RESULT_MAX_LINES).enumerate() {
+        let remaining = TOOL_RESULT_MAX_BYTES.saturating_sub(used_bytes);
+        if line.len() > remaining || (idx > 0 && line.len() + 1 > remaining) {
+            let mut truncated = String::new();
+            let mut used = 0usize;
+            for ch in line.chars() {
+                let len = ch.len_utf8();
+                if used + len > remaining {
+                    break;
+                }
+                truncated.push(ch);
+                used += len;
+            }
+            shown.push(truncated);
+            cut_by_bytes = true;
+            break;
+        }
+        shown.push((*line).to_string());
+        used_bytes = used_bytes.saturating_add(line.len().saturating_add(1));
+    }
+    let truncated = shown.len() < all_lines.len() || cut_by_bytes;
+    if truncated {
+        let mut remaining_lines = all_lines.len().saturating_sub(shown.len());
+        if cut_by_bytes && remaining_lines == 0 {
+            remaining_lines = 1;
+        }
+        (shown, Some(remaining_lines))
+    } else {
+        (shown, None)
+    }
+}
+
+fn text_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        vec![""]
+    } else {
+        text.lines().collect()
+    }
+}
+
+/// Логические (до переноса) строки записи лога в виде стилизованных спанов.
+fn entry_logical_lines(
+    entry: &LogEntry,
+    expanded: bool,
+    theme: &Theme,
+) -> Vec<Vec<Span<'static>>> {
+    let base = base_style(theme);
+    match entry {
+        LogEntry::Legacy(line) => {
+            vec![vec![Span::styled(line.clone(), log_line_style(line, theme))]]
+        }
+        LogEntry::Plain(text) => text_lines(text)
+            .into_iter()
+            .map(|line| {
+                let style = if FAICODE_BANNER.contains(&line) {
+                    base.fg(theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    base
+                };
+                vec![Span::styled(line.to_string(), style)]
+            })
+            .collect(),
+        LogEntry::Prompt(text) => {
+            let style = base.fg(theme.emphasis).add_modifier(Modifier::BOLD);
+            text_lines(text)
+                .into_iter()
+                .map(|line| vec![Span::styled(format!("▸ {line}"), style)])
+                .collect()
+        }
+        LogEntry::Answer(text) | LogEntry::Preamble(text) => {
+            let mut out = Vec::new();
+            for mut spans in render_markdown_lines(text, base, theme) {
+                let mut with_prefix = vec![Span::styled("◯ ".to_string(), base)];
+                with_prefix.append(&mut spans);
+                out.push(with_prefix);
+            }
+            out
+        }
+        LogEntry::Reasoning(text) => {
+            let muted = base.fg(theme.muted);
+            let lines = text.lines().count();
+            let arrow = if expanded { "▾" } else { "▸" };
+            let header = format!("◇ Thinking ({lines} lines) {arrow}");
+            let mut out = vec![vec![Span::styled(header, muted)]];
+            if expanded {
+                for mut spans in render_markdown_lines(text, muted, theme) {
+                    let mut with_prefix = vec![Span::styled("◇ ".to_string(), muted)];
+                    with_prefix.append(&mut spans);
+                    out.push(with_prefix);
+                }
+            }
+            out
+        }
+        LogEntry::ToolCall { name, arguments } => {
+            let style = base.fg(theme.accent).add_modifier(Modifier::BOLD);
+            let preview = tool_args_preview(arguments);
+            let line = if preview.is_empty() {
+                format!("⚙ {name}")
+            } else {
+                format!("⚙ {name} {preview}")
+            };
+            vec![vec![Span::styled(line, style)]]
+        }
+        LogEntry::ToolResult { content, is_error } => {
+            let style = if *is_error {
+                base.fg(theme.err).add_modifier(Modifier::BOLD)
+            } else {
+                base
+            };
+            let prefix = if *is_error { "✖ " } else { "↳ " };
+            let (lines, remaining) = tool_result_preview(content);
+            let mut out: Vec<Vec<Span<'static>>> = lines
+                .into_iter()
+                .map(|line| vec![Span::styled(format!("{prefix}{line}"), style)])
+                .collect();
+            if let Some(remaining) = remaining {
+                out.push(vec![Span::styled(
+                    format!("{prefix}… {remaining} more lines"),
+                    style,
+                )]);
+            }
+            out
+        }
+        LogEntry::Error(text) => {
+            let style = base.fg(theme.err).add_modifier(Modifier::BOLD);
+            text_lines(text)
+                .into_iter()
+                .map(|line| vec![Span::styled(format!("✖ {line}"), style)])
+                .collect()
+        }
+    }
+}
+
+/// Перенести стилизованные спаны по ширине, сохраняя стили каждого символа.
+fn wrap_styled(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut chars: Vec<(char, Style)> = Vec::new();
+    for span in spans {
+        for ch in span.content.chars() {
+            chars.push((ch, span.style));
+        }
+    }
+    if chars.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut lines = Vec::new();
+    for chunk in chars.chunks(width) {
+        let mut line: Vec<Span<'static>> = Vec::new();
+        let mut current_style: Option<Style> = None;
+        let mut current_text = String::new();
+        for (ch, style) in chunk {
+            if current_style != Some(*style) {
+                if let Some(prev) = current_style {
+                    line.push(Span::styled(std::mem::take(&mut current_text), prev));
+                }
+                current_style = Some(*style);
+            }
+            current_text.push(*ch);
+        }
+        if let Some(prev) = current_style {
+            line.push(Span::styled(current_text, prev));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Визуальные строки одной записи лога (с переносом по `width`).
+fn entry_visual_lines(
+    entry: &LogEntry,
+    expanded: bool,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Vec<Span<'static>>> {
+    let mut out = Vec::new();
+    for logical in entry_logical_lines(entry, expanded, theme) {
+        out.extend(wrap_styled(&logical, width as usize));
+    }
+    out
+}
+
+/// Сколько визуальных строк займёт одна запись лога при ширине `width`.
+pub fn entry_visual_line_count(entry: &LogEntry, expanded: bool, width: u16) -> usize {
+    let theme = Theme::light();
+    entry_visual_lines(entry, expanded, &theme, width).len()
+}
+
+/// Сколько визуальных строк займёт типизированный лог целиком.
+pub fn entries_visual_line_count(
+    log: &[LogEntry],
+    expanded_reasoning: Option<usize>,
+    width: u16,
+) -> usize {
+    log.iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            entry_visual_line_count(entry, expanded_reasoning == Some(idx), width)
+        })
+        .sum()
+}
+
 /// Подсказка в пустом поле ввода (R7).
 pub const INPUT_PLACEHOLDER: &str = "type a prompt, Enter to send, Esc to quit";
 
@@ -561,6 +1129,27 @@ pub fn draw(
     scroll: usize,
     status: &str,
 ) {
+    let entries: Vec<LogEntry> = log.iter().cloned().map(LogEntry::Legacy).collect();
+    draw_entries(
+        frame, zones, theme, &entries, None, input, cursor, scroll, status,
+    );
+}
+
+/// Отрисовать кадр по типизированному логу (R13): reasoning-блоки
+/// сворачиваются, кроме записи с индексом `expanded_reasoning`, Markdown
+/// разбирается во время отрисовки.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_entries(
+    frame: &mut Frame,
+    zones: &Zones,
+    theme: &Theme,
+    log: &[LogEntry],
+    expanded_reasoning: Option<usize>,
+    input: &str,
+    cursor: usize,
+    scroll: usize,
+    status: &str,
+) {
     // Залить весь кадр фоном темы до виджетов (ratatui: Buffer::set_style на
     // area — все клетки; незакрашенные места иначе остаются чёрными).
     let area = frame.area();
@@ -571,10 +1160,10 @@ pub fn draw(
     // Лог: перенос длинных строк + автопрокрутка к концу.
     let log_inner = zone_inner(zones.log);
     let mut visual_lines: Vec<Line> = Vec::new();
-    for line in log {
-        let style = log_line_style(line, theme);
-        for segment in wrap_log_line(line, log_inner.width) {
-            visual_lines.push(Line::from(Span::styled(segment, style)));
+    for (idx, entry) in log.iter().enumerate() {
+        let expanded = expanded_reasoning == Some(idx);
+        for spans in entry_visual_lines(entry, expanded, theme, log_inner.width) {
+            visual_lines.push(Line::from(spans));
         }
     }
     let total = visual_lines.len();
@@ -1189,5 +1778,190 @@ mod tests {
             Some(rgb(0x13, 0x0B, 0xB9))
         );
         assert_eq!(parse_color(""), None);
+    }
+
+    fn spans_text(spans: &[Span<'static>]) -> String {
+        spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn markdown_inline_styles_and_block_prefixes_use_theme_roles() {
+        let theme = theme();
+        let base = base_style(&theme);
+        let spans = parse_inline(
+            "**bold** *it* _em_ `code` ~~old~~ **unclosed",
+            base,
+            &theme,
+        );
+        let find = |needle: &str| {
+            spans
+                .iter()
+                .find(|s| s.content.as_ref() == needle)
+                .expect("span")
+        };
+        assert!(find("bold").style.add_modifier.contains(Modifier::BOLD));
+        assert!(find("it").style.add_modifier.contains(Modifier::ITALIC));
+        assert!(find("em").style.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(find("code").style.fg, Some(theme.emphasis));
+        assert_eq!(find("code").style.bg, Some(theme.surface));
+        assert!(find("old").style.add_modifier.contains(Modifier::CROSSED_OUT));
+        assert!(spans_text(&spans).contains("**unclosed"));
+
+        let md = "# Title\n## Sub\n- item\n1. first\n> quoted\n---\n```rust\nlet x = 1;\n```\nafter";
+        let lines = render_markdown_lines(md, base, &theme);
+        let texts: Vec<String> = lines.iter().map(|l| spans_text(l)).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Title",
+                "Sub",
+                "• item",
+                "1. first",
+                "│ quoted",
+                "---",
+                "let x = 1;",
+                "after"
+            ]
+        );
+        assert_eq!(lines[0][0].style.fg, Some(theme.accent));
+        assert!(lines[0][0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(lines[4].iter().all(|s| s.style.fg == Some(theme.muted)));
+        assert_eq!(lines[6][0].style.bg, Some(theme.surface));
+    }
+
+    #[test]
+    fn reasoning_entry_is_collapsed_until_expanded() {
+        let theme = theme();
+        let entry = LogEntry::Reasoning("first **bold**\nsecond".to_string());
+        let collapsed = entry_logical_lines(&entry, false, &theme);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(spans_text(&collapsed[0]), "◇ Thinking (2 lines) ▸");
+        assert_eq!(collapsed[0][0].style.fg, Some(theme.muted));
+
+        let expanded = entry_logical_lines(&entry, true, &theme);
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(spans_text(&expanded[0]), "◇ Thinking (2 lines) ▾");
+        assert_eq!(spans_text(&expanded[1]), "◇ first bold");
+        let bold = expanded[1]
+            .iter()
+            .find(|s| s.content.as_ref() == "bold")
+            .expect("bold span");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(bold.style.fg, Some(theme.muted));
+        assert_eq!(spans_text(&expanded[2]), "◇ second");
+
+        assert_eq!(entry_visual_line_count(&entry, false, 40), 1);
+        assert_eq!(entry_visual_line_count(&entry, true, 40), 3);
+        assert_eq!(entries_visual_line_count(std::slice::from_ref(&entry), Some(0), 40), 3);
+        assert_eq!(entries_visual_line_count(&[entry], None, 40), 1);
+    }
+
+    #[test]
+    fn tool_call_and_result_previews_are_bounded() {
+        let theme = theme();
+        let args = format!("{{\n\"path\":\"{}\"\n}}", "a".repeat(300));
+        let preview = tool_args_preview(&args);
+        assert!(!preview.contains('\n'));
+        assert!(preview.starts_with("{\\n\"path\":\""));
+        assert!(preview.ends_with('…'));
+        assert_eq!(preview.chars().count(), TOOL_ARGS_PREVIEW_CHARS + 1);
+
+        let call = LogEntry::ToolCall {
+            name: "read".to_string(),
+            arguments: args,
+        };
+        let call_lines = entry_logical_lines(&call, false, &theme);
+        assert_eq!(call_lines.len(), 1);
+        let call_text = spans_text(&call_lines[0]);
+        assert!(call_text.starts_with("⚙ read {\\n"));
+        assert_eq!(call_lines[0][0].style.fg, Some(theme.accent));
+        assert!(call_lines[0][0]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+
+        let content: String = (0..30).map(|i| format!("row {i}\n")).collect();
+        let (shown, remaining) = tool_result_preview(&content);
+        assert_eq!(shown.len(), TOOL_RESULT_MAX_LINES);
+        assert_eq!(remaining, Some(10));
+        let result = LogEntry::ToolResult {
+            content,
+            is_error: false,
+        };
+        let result_lines = entry_logical_lines(&result, false, &theme);
+        assert_eq!(result_lines.len(), 21);
+        assert_eq!(spans_text(&result_lines[0]), "↳ row 0");
+        assert_eq!(spans_text(&result_lines[20]), "↳ … 10 more lines");
+        assert_eq!(result_lines[0][0].style.fg, Some(theme.fg));
+
+        let huge = "x".repeat(3000);
+        let (shown, remaining) = tool_result_preview(&huge);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].len(), TOOL_RESULT_MAX_BYTES);
+        assert_eq!(remaining, Some(1));
+
+        // Усечение по байтам не рвёт многобайтовый UTF-8 символ.
+        let cyrillic = "я".repeat(1500);
+        let (shown, remaining) = tool_result_preview(&cyrillic);
+        assert_eq!(shown[0].len(), TOOL_RESULT_MAX_BYTES);
+        assert_eq!(remaining, Some(1));
+
+        let error = LogEntry::ToolResult {
+            content: "boom".to_string(),
+            is_error: true,
+        };
+        let error_lines = entry_logical_lines(&error, false, &theme);
+        assert_eq!(spans_text(&error_lines[0]), "✖ boom");
+        assert_eq!(error_lines[0][0].style.fg, Some(theme.err));
+        assert!(error_lines[0][0]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn draw_entries_renders_typed_entries_and_toggles_reasoning() {
+        let backend = ratatui::backend::TestBackend::new(50, 16);
+        let mut rat_terminal = RatTerminal::new(backend).unwrap();
+        let zones = layout(Rect::new(0, 0, 50, 16));
+        let theme = theme();
+        let log = vec![
+            LogEntry::Reasoning("hidden **thought**".to_string()),
+            LogEntry::ToolCall {
+                name: "read".to_string(),
+                arguments: r#"{"path":"a.txt"}"#.to_string(),
+            },
+            LogEntry::ToolResult {
+                content: "file body".to_string(),
+                is_error: false,
+            },
+            LogEntry::Answer("**done** `code`".to_string()),
+        ];
+        let screen_of = |terminal: &RatTerminal<ratatui::backend::TestBackend>| -> String {
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        let _ = rat_terminal.draw(|frame| {
+            draw_entries(frame, &zones, &theme, &log, None, "", 0, 0, "ok")
+        });
+        let screen = screen_of(&rat_terminal);
+        assert!(screen.contains("◇ Thinking (1 lines) ▸"));
+        assert!(screen.contains("⚙ read {\"path\":\"a.txt\"}"));
+        assert!(screen.contains("↳ file body"));
+        assert!(screen.contains("◯ done"));
+        assert!(screen.contains("code"));
+        assert!(!screen.contains("hidden"));
+
+        let _ = rat_terminal.draw(|frame| {
+            draw_entries(frame, &zones, &theme, &log, Some(0), "", 0, 0, "ok")
+        });
+        let expanded_screen = screen_of(&rat_terminal);
+        assert!(expanded_screen.contains("◇ Thinking (1 lines) ▾"));
+        assert!(expanded_screen.contains("◇ hidden thought"));
     }
 }
