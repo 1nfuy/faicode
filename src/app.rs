@@ -35,7 +35,7 @@ use crate::provider::build_model;
 use crate::session::{self, SavedSession, Session, SESSION_SEPARATOR, SESSION_VERSION};
 use crate::tools::Tools;
 use crate::tui;
-use crate::tui::{FAICODE_BANNER, LogEntry};
+use crate::tui::{LogEntry, FAICODE_BANNER};
 
 /// Кадры спиннера, пока идёт запрос.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -100,10 +100,7 @@ async fn run_agent_request_with_events(
         agent = agent.with_events(event_tx);
         Some(tokio::spawn(async move {
             while let Some(event) = event_rx.recv().await {
-                if app_tx
-                    .send(AppEvent::Progress { id, event })
-                    .is_err()
-                {
+                if app_tx.send(AppEvent::Progress { id, event }).is_err() {
                     break;
                 }
             }
@@ -130,8 +127,8 @@ async fn run_agent_request_with_events(
 /// Состояние TUI: лог, ввод, статус, текущий запрос и история диалога.
 struct UiState {
     log: Vec<LogEntry>,
-    /// Индекс раскрытого reasoning-блока (только один; не сохраняется).
-    expanded_reasoning: Option<usize>,
+    /// Раскрыты ли все reasoning-блоки сразу (Ctrl-R; не сохраняется).
+    expand_reasoning: bool,
     input: String,
     /// Позиция курсора ввода в символах (не байтах), 0..=длина.
     cursor: usize,
@@ -178,7 +175,7 @@ impl UiState {
         )));
         Self {
             log,
-            expanded_reasoning: None,
+            expand_reasoning: false,
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
@@ -336,7 +333,11 @@ impl UiState {
     /// сверх лимита отбрасываются вместе с их визуальной высотой.
     fn push_entry(&mut self, entry: LogEntry) {
         if self.scroll > 0 {
-            let added = tui::entry_visual_line_count(&entry, false, self.log_width);
+            let mut added =
+                tui::entry_visual_line_count(&entry, self.expand_reasoning, self.log_width);
+            if !self.log.is_empty() && tui::is_conversational_entry(&entry) {
+                added = added.saturating_add(1);
+            }
             self.scroll = self.scroll.saturating_add(added);
         }
         self.log.push(entry);
@@ -348,26 +349,16 @@ impl UiState {
             return;
         }
         let excess = self.log.len() - MAX_LOG_LINES;
-        let previous_expanded = self.expanded_reasoning;
-        let mut dropped = 0usize;
-        for (idx, entry) in self.log.iter().enumerate().take(excess) {
-            if self.scroll > 0 {
-                dropped = dropped.saturating_add(tui::entry_visual_line_count(
-                    entry,
-                    previous_expanded == Some(idx),
-                    self.log_width,
-                ));
-            }
-        }
+        let before = if self.scroll > 0 {
+            tui::entries_visual_line_count(&self.log, self.expand_reasoning, self.log_width)
+        } else {
+            0
+        };
         self.log.drain(..excess);
-        self.expanded_reasoning = previous_expanded.and_then(|idx| {
-            if idx >= excess {
-                Some(idx - excess)
-            } else {
-                None
-            }
-        });
         if self.scroll > 0 {
+            let after =
+                tui::entries_visual_line_count(&self.log, self.expand_reasoning, self.log_width);
+            let dropped = before.saturating_sub(after);
             self.scroll = self.scroll.saturating_sub(dropped);
         }
     }
@@ -375,12 +366,14 @@ impl UiState {
     /// Предел прокрутки: насколько визуальных строк лога выше окна.
     fn max_scroll(&self) -> usize {
         let total =
-            tui::entries_visual_line_count(&self.log, self.expanded_reasoning, self.log_width);
+            tui::entries_visual_line_count(&self.log, self.expand_reasoning, self.log_width);
         total.saturating_sub(self.log_page)
     }
 
-    /// Ctrl-R: свернуть/развернуть самый новый Thinking-блок (R13).
-    fn toggle_latest_reasoning(&mut self) {
+    /// Ctrl-R: раскрыть все Thinking-блоки сразу; повторное нажатие
+    /// сворачивает их все и возвращает follow. При раскрытии вид
+    /// прокручивается к самому новому блоку.
+    fn toggle_reasoning(&mut self) {
         let Some(idx) = self
             .log
             .iter()
@@ -388,36 +381,16 @@ impl UiState {
         else {
             return;
         };
-        let previous = self.expanded_reasoning;
-        let mut delta: isize = 0;
-        if let Some(prev_idx) = previous {
-            if let Some(entry) = self.log.get(prev_idx) {
-                let expanded =
-                    tui::entry_visual_line_count(entry, true, self.log_width) as isize;
-                let collapsed =
-                    tui::entry_visual_line_count(entry, false, self.log_width) as isize;
-                delta -= expanded - collapsed;
-            }
+        if self.expand_reasoning {
+            self.expand_reasoning = false;
+            self.scroll = 0;
+            return;
         }
-        if previous == Some(idx) {
-            self.expanded_reasoning = None;
-        } else {
-            if let Some(entry) = self.log.get(idx) {
-                let expanded =
-                    tui::entry_visual_line_count(entry, true, self.log_width) as isize;
-                let collapsed =
-                    tui::entry_visual_line_count(entry, false, self.log_width) as isize;
-                delta += expanded - collapsed;
-            }
-            self.expanded_reasoning = Some(idx);
-        }
-        if self.scroll > 0 {
-            if delta > 0 {
-                self.scroll = self.scroll.saturating_add(delta as usize);
-            } else if delta < 0 {
-                self.scroll = self.scroll.saturating_sub((-delta) as usize);
-            }
-        }
+        self.expand_reasoning = true;
+        let total = tui::entries_visual_line_count(&self.log, true, self.log_width);
+        let top_line = tui::entry_top_visual_line(&self.log, idx, true, self.log_width);
+        let desired = total.saturating_sub(self.log_page).saturating_sub(top_line);
+        self.scroll = desired;
         self.clamp_scroll();
     }
 
@@ -495,7 +468,9 @@ impl UiState {
                 self.status = format!("running {name}…");
                 self.push_entry(LogEntry::ToolCall { name, arguments });
             }
-            AgentEvent::ToolResult { content, is_error, .. } => {
+            AgentEvent::ToolResult {
+                content, is_error, ..
+            } => {
                 self.push_entry(LogEntry::ToolResult { content, is_error });
                 self.status = "request to model…".to_string();
             }
@@ -571,7 +546,7 @@ impl UiState {
                 .iter()
                 .map(|s| LogEntry::Plain((*s).to_string())),
         );
-        self.expanded_reasoning = None;
+        self.expand_reasoning = false;
         self.scroll = 0;
     }
 
@@ -600,7 +575,7 @@ impl UiState {
             .cloned()
             .unwrap_or_default();
         self.session = Session::restore(saved.messages);
-        self.expanded_reasoning = None;
+        self.expand_reasoning = false;
 
         if !saved.log.is_empty() {
             self.log = saved.log;
@@ -640,6 +615,21 @@ fn idle_status(config: &Config) -> String {
     )
 }
 
+/// Каноническая латинская буква Ctrl-сочетания с учётом русской раскладки
+/// и верхнего регистра. `None` — сочетание не привязано.
+fn ctrl_shortcut_char(ch: char) -> Option<char> {
+    match ch {
+        'c' | 'C' | 'с' | 'С' => Some('c'),
+        't' | 'T' | 'е' | 'Е' => Some('t'),
+        'l' | 'L' | 'д' | 'Д' => Some('l'),
+        'r' | 'R' | 'к' | 'К' => Some('r'),
+        'u' | 'U' | 'г' | 'Г' => Some('u'),
+        'p' | 'P' | 'з' | 'З' => Some('p'),
+        'n' | 'N' | 'т' | 'Т' => Some('n'),
+        _ => None,
+    }
+}
+
 /// Обработать нажатие клавиши. `true` — выйти из TUI.
 fn handle_key(
     key: &KeyEvent,
@@ -650,42 +640,46 @@ fn handle_key(
 ) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Char('c') if ctrl => {
-            // R7: в работе — отмена запроса, в простое — выход.
-            if state.running {
-                state.cancel();
-                false
-            } else {
-                true
+        KeyCode::Char(c) if ctrl => match ctrl_shortcut_char(c) {
+            Some('c') => {
+                // R7: в работе — отмена запроса, в простое — выход.
+                if state.running {
+                    state.cancel();
+                    false
+                } else {
+                    true
+                }
             }
-        }
-        KeyCode::Char('t') if ctrl => {
-            *theme = (*theme).next();
-            state.status = format!("theme: {}", theme.name);
-            false
-        }
-        KeyCode::Char('l') if ctrl => {
-            state.reset_log();
-            state.status = "log cleared".to_string();
-            false
-        }
-        KeyCode::Char('r') if ctrl => {
-            state.toggle_latest_reasoning();
-            false
-        }
-        KeyCode::Char('u') if ctrl => {
-            state.reset_input();
-            state.status = "input cleared".to_string();
-            false
-        }
-        KeyCode::Char('p') if ctrl => {
-            state.history_prev();
-            false
-        }
-        KeyCode::Char('n') if ctrl => {
-            state.history_next();
-            false
-        }
+            Some('t') => {
+                *theme = (*theme).next();
+                state.status = format!("theme: {}", theme.name);
+                false
+            }
+            Some('l') => {
+                state.reset_log();
+                state.status = "log cleared".to_string();
+                false
+            }
+            Some('r') => {
+                state.toggle_reasoning();
+                false
+            }
+            Some('u') => {
+                state.reset_input();
+                state.status = "input cleared".to_string();
+                false
+            }
+            Some('p') => {
+                state.history_prev();
+                false
+            }
+            Some('n') => {
+                state.history_next();
+                false
+            }
+            // Ctrl + непривязанная клавиша ничего не вводит в поле.
+            _ => false,
+        },
         KeyCode::Char(c) => {
             state.insert_char(c);
             false
@@ -875,7 +869,7 @@ pub async fn run_app(
                     &zones,
                     &theme,
                     &state.log,
-                    state.expanded_reasoning,
+                    state.expand_reasoning,
                     &state.input,
                     state.cursor,
                     state.scroll,
@@ -992,10 +986,7 @@ mod tests {
         assert!(state.submit("hi", &cfg, &tx));
         let id = state.active_run.expect("active run");
 
-        assert!(state.apply_progress(
-            id,
-            AgentEvent::Reasoning("step one\nstep two".to_string())
-        ));
+        assert!(state.apply_progress(id, AgentEvent::Reasoning("step one\nstep two".to_string())));
         assert!(state.apply_progress(id, AgentEvent::Preamble("**reading** now".to_string())));
         assert!(state.apply_progress(
             id,
@@ -1047,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_r_toggles_newest_reasoning_and_restore_starts_collapsed() {
+    fn ctrl_r_toggles_all_reasoning_and_restore_starts_collapsed() {
         let cfg = Config::default();
         let mut state = UiState::new(&cfg);
         state.log.clear();
@@ -1055,29 +1046,89 @@ mod tests {
         state.log_page = 10;
         state.push_entry(LogEntry::Reasoning("old".to_string()));
         state.push_entry(LogEntry::Reasoning("c\nd\ne".to_string()));
-        assert_eq!(state.expanded_reasoning, None);
-        let collapsed = tui::entries_visual_line_count(&state.log, None, 20);
+        assert!(!state.expand_reasoning);
+        let collapsed = tui::entries_visual_line_count(&state.log, false, 20);
 
         press(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL);
-        assert_eq!(state.expanded_reasoning, Some(1));
-        assert!(
-            tui::entries_visual_line_count(&state.log, state.expanded_reasoning, 20) > collapsed
-        );
+        assert!(state.expand_reasoning);
+        assert!(tui::entries_visual_line_count(&state.log, true, 20) > collapsed);
+        // Раскрыты оба блока, а не только самый новый.
+        assert!(tui::entries_visual_line_count(&state.log, true, 20) >= collapsed + 4);
 
-        // Повторный Ctrl-R сворачивает самый новый блок.
+        // Повторный Ctrl-R сворачивает все блоки и возвращает follow.
+        state.scroll = 2;
         press(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL);
-        assert_eq!(state.expanded_reasoning, None);
+        assert!(!state.expand_reasoning);
+        assert_eq!(state.scroll, 0);
 
         press(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL);
-        assert_eq!(state.expanded_reasoning, Some(1));
+        assert!(state.expand_reasoning);
         let saved = state.snapshot();
         let mut restored = UiState::new(&cfg);
         restored.restore(saved);
-        assert_eq!(restored.expanded_reasoning, None);
+        assert!(!restored.expand_reasoning);
         assert!(restored
             .log
             .iter()
             .any(|e| matches!(e, LogEntry::Reasoning(t) if t == "c\nd\ne")));
+    }
+
+    #[test]
+    fn ctrl_r_scrolls_newest_reasoning_block_into_view() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        state.log.clear();
+        state.log_width = 40;
+        state.log_page = 3;
+        state.push_entry(LogEntry::Reasoning("old block".to_string()));
+        state.push_entry(LogEntry::Reasoning("a\nb\nc\nd\ne".to_string()));
+        state.push_entry(LogEntry::ToolCall {
+            name: "read".to_string(),
+            arguments: "{}".to_string(),
+        });
+        state.push_entry(LogEntry::Answer("final".to_string()));
+        press(&mut state, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(state.expand_reasoning);
+        let total = tui::entries_visual_line_count(&state.log, true, 40);
+        let top_line = state
+            .log
+            .iter()
+            .position(|e| matches!(e, LogEntry::Reasoning(t) if t == "a\nb\nc\nd\ne"))
+            .map(|idx| tui::entry_top_visual_line(&state.log, idx, true, 40))
+            .expect("reasoning index");
+        assert!(total > state.log_page);
+        // Верх окна совпадает с началом самого нового блока.
+        assert_eq!(total - state.log_page - state.scroll, top_line);
+    }
+
+    #[test]
+    fn ctrl_shortcuts_work_on_russian_layout_and_ctrl_never_inserts_text() {
+        let cfg = Config::default();
+        let mut state = UiState::new(&cfg);
+        state.log.clear();
+        state.log_width = 20;
+        state.log_page = 10;
+        state.push_entry(LogEntry::Reasoning("x\ny".to_string()));
+
+        // Ctrl-к (русская раскладка) раскрывает reasoning, буква не вводится.
+        press(&mut state, KeyCode::Char('к'), KeyModifiers::CONTROL);
+        assert!(state.expand_reasoning);
+        assert!(state.input.is_empty());
+        press(&mut state, KeyCode::Char('К'), KeyModifiers::CONTROL);
+        assert!(!state.expand_reasoning);
+
+        // Ctrl-е (русская Т) меняет тему, Ctrl-д (русская Л) очищает лог.
+        press(&mut state, KeyCode::Char('е'), KeyModifiers::CONTROL);
+        assert!(state.status.starts_with("theme: "));
+        press(&mut state, KeyCode::Char('д'), KeyModifiers::CONTROL);
+        assert!(!state
+            .log
+            .iter()
+            .any(|e| matches!(e, LogEntry::Reasoning(_))));
+
+        // Ctrl + непривязанная буква ничего не вставляет в поле ввода.
+        press(&mut state, KeyCode::Char('ж'), KeyModifiers::CONTROL);
+        assert!(state.input.is_empty());
     }
 
     #[test]
@@ -1250,7 +1301,7 @@ mod tests {
         let mut state = state_with_log(10);
         state.scroll = 3;
         let top = |state: &UiState| {
-            tui::entries_visual_line_count(&state.log, state.expanded_reasoning, state.log_width)
+            tui::entries_visual_line_count(&state.log, state.expand_reasoning, state.log_width)
                 .saturating_sub(state.log_page)
                 .saturating_sub(state.scroll)
         };
