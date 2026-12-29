@@ -18,9 +18,11 @@ chat/completions API**, workspace-guarded tools, and a scriptable headless mode.
 ```
 ┌─ log ────────────────────────────────────────┐
 │ ▸ list the files in src                      │
-│ ◯ src/main.rs — CLI entry point              │
-│ ◯ src/agent.rs — tool loop                   │
-│ ◯ src/tools.rs — sandboxed tools             │
+│                                              │
+│ ◯ Here are the files:                        │
+│   src/main.rs — CLI entry point              │
+│   src/agent.rs — tool loop                   │
+│   src/tools.rs — sandboxed tools             │
 ├─ status ─────────────────────────────────────┤
 │ ⠹ GigaChat-Pro · working · 2s                │
 ├─ input ──────────────────────────────────────┤
@@ -67,10 +69,10 @@ The same binary runs headless: one JSON line on stdout, exit codes `0` / `1` /
   incrementally assembled tool-call arguments; the provider reassembles each
   response (text or tool calls) before the agent loop and TUI consume it.
 - **Live reasoning and tool progress** — each model step's reasoning appears
-  as a collapsed `◇ Thinking` block (Ctrl-R toggles the newest), tool calls
-  show as `⚙` lines, results as `↳` (errors `✖`), and answers/preambles render
-  a Markdown subset (bold, italic, inline code, headings, lists, quotes,
-  fenced code blocks).
+  as a collapsed `◇ Thinking` block (Ctrl-R toggles all of them), tool calls
+  show as `⚙` lines, results as one compact `↳` line (errors `✖`), and
+  answers/preambles render a Markdown subset (bold, italic, inline code,
+  headings, lists, quotes, fenced code blocks).
 - **Three-zone TUI** — log, status and input with Rounded borders; six palettes
   (FAI MSU light/dark, lavender, warm paper, midnight, Nord) live only in
   `src/theme.rs`, and Ctrl-T cycles them.
@@ -165,7 +167,7 @@ Zones:
 
 | Zone | What it shows |
 |---|---|
-| **log** | ASCII banner on start, `▸` requests, collapsed `◇ Thinking` blocks, `⚙` tool calls, `↳` tool results (errors `✖`), `◯` answers/preambles rendered as a Markdown subset, `✖` errors; long lines wrap and the view follows the newest line until you scroll up |
+| **log** | ASCII banner on start, `▸` requests, collapsed `◇ Thinking` blocks, `⚙` tool calls, single-line `↳` tool results (errors `✖`), `◯` answers/preambles rendered as a Markdown subset (first line only carries the glyph; continuation and blank lines carry none), `✖` errors; blank lines separate conversational replies, long lines wrap with a two-space continuation indent, and the view follows the newest line until you scroll up |
 | **status** | idle: `ready · profile · provider · model · workspace · Ctrl-T theme · Ctrl-R thinking · Ctrl-L clear · Esc exit` (the profile is omitted when none is selected); running: spinner, current activity (`request to model…` / `running <tool>…`) and elapsed seconds; scrolled: `↑ N lines · Esc to follow` (takes precedence) |
 | **input** | the prompt you are typing (512 characters max), cursor placed where you type |
 
@@ -183,18 +185,25 @@ Keys:
 | Esc | return the log to follow when scrolled; otherwise quit when idle (ignored while a request is running) |
 | Ctrl-C | cancel the running request; quit when idle — the terminal is restored in both cases |
 | Ctrl-T | cycle through all six themes |
-| Ctrl-R | expand or collapse the newest `◇ Thinking` block |
+| Ctrl-R | expand or collapse all `◇ Thinking` blocks (expanding scrolls the newest into view; collapsing returns to follow) |
 | Ctrl-L | clear the log (the banner comes back) |
 | Ctrl-U | clear the input |
 
+Ctrl shortcuts work on the Russian keyboard layout too (`Ctrl-к` = Ctrl-R, `Ctrl-е` = Ctrl-T, `Ctrl-д` = Ctrl-L, `Ctrl-с` = Ctrl-C, `Ctrl-г` = Ctrl-U, `Ctrl-з` = Ctrl-P, `Ctrl-т` = Ctrl-N), and Ctrl + any unbound key never inserts text into the input.
+
 While a request runs, each step's reasoning is appended collapsed as
-`◇ Thinking (N lines) ▸`; Ctrl-R expands it (lines prefixed `◇`, Markdown
-rendered) and toggles it back. Tool calls show as `⚙ name args` (newlines
-escaped, arguments previewed up to 200 characters), results as `↳` (first 20
-lines or 2 KiB, then `… N more lines`), failed results as `✖`. Reasoning,
-preambles and tool progress are display-only: they are saved in the session log
-but never replayed into the model's context (see ADR 0003). Headless output is
-unchanged.
+`◇ Thinking (N lines) ▸`; Ctrl-R expands all blocks at once (muted, indented
+two spaces, Markdown rendered), scrolls the newest block into view, and a
+second Ctrl-R collapses them and returns to follow. Tool calls show as
+`⚙ name args` (newlines escaped, arguments previewed up to 80 characters);
+results are one line `↳ first line` (truncated to 120 characters, with
+`… N more lines` when there are more lines), failed results use `✖`. Answers
+and preambles render a Markdown subset with a single `◯` on the first line;
+continuation lines are indented two spaces without a glyph and blank lines stay
+empty. One blank line separates conversational entries (`▸`, `◯`, `✖`).
+Reasoning, preambles and tool progress are display-only: they are saved in the
+session log but never replayed into the model's context (see ADR 0003).
+Headless output is unchanged.
 
 Each prompt and answer is appended to a bounded dialog history (64 messages,
 whole turns only), so follow-up questions keep context without growing forever.

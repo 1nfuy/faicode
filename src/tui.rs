@@ -591,10 +591,9 @@ impl<'de> Deserialize<'de> for LogEntry {
 }
 
 /// Предел превью аргументов тула в строке лога (в символах).
-const TOOL_ARGS_PREVIEW_CHARS: usize = 200;
-/// Предел превью результата тула: строк и байт.
-const TOOL_RESULT_MAX_LINES: usize = 20;
-const TOOL_RESULT_MAX_BYTES: usize = 2048;
+const TOOL_ARGS_PREVIEW_CHARS: usize = 80;
+/// Предел превью первой строки результата тула (в символах).
+const TOOL_RESULT_PREVIEW_CHARS: usize = 120;
 
 fn base_style(theme: &Theme) -> Style {
     Style::default().fg(theme.fg).bg(theme.bg)
@@ -756,10 +755,7 @@ fn render_markdown_lines(text: &str, base: Style, theme: &Theme) -> Vec<Vec<Span
             continue;
         }
         if in_code {
-            out.push(vec![Span::styled(
-                line.to_string(),
-                base.bg(theme.surface),
-            )]);
+            out.push(vec![Span::styled(line.to_string(), base.bg(theme.surface))]);
             continue;
         }
         let trimmed = line.trim_start();
@@ -809,59 +805,90 @@ fn render_markdown_lines(text: &str, base: Style, theme: &Theme) -> Vec<Vec<Span
 }
 
 fn escape_args(arguments: &str) -> String {
-    arguments
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    arguments.replace('\n', "\\n").replace('\r', "\\r")
 }
 
-fn tool_args_preview(arguments: &str) -> String {
-    let escaped = escape_args(arguments);
-    let mut chars = escaped.chars();
-    let mut out: String = chars.by_ref().take(TOOL_ARGS_PREVIEW_CHARS).collect();
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         out.push('…');
     }
     out
 }
 
-fn tool_result_preview(content: &str) -> (Vec<String>, Option<usize>) {
-    let all_lines: Vec<&str> = content.lines().collect();
-    if all_lines.is_empty() {
-        return (vec![String::new()], None);
+fn tool_args_preview(arguments: &str) -> String {
+    truncate_chars(&escape_args(arguments), TOOL_ARGS_PREVIEW_CHARS)
+}
+
+/// Компактная однострочная сводка результата тула: первая строка (до
+/// `TOOL_RESULT_PREVIEW_CHARS` символов) и число остальных строк.
+fn tool_result_line(content: &str) -> String {
+    let mut lines = content.lines();
+    let first = lines.next().unwrap_or("");
+    let more = lines.count();
+    let mut out = truncate_chars(first, TOOL_RESULT_PREVIEW_CHARS);
+    if more > 0 {
+        if out.ends_with('…') {
+            out.push_str(&format!(" {more} more lines"));
+        } else {
+            out.push_str(&format!(" … {more} more lines"));
+        }
     }
-    let mut shown: Vec<String> = Vec::new();
-    let mut used_bytes = 0usize;
-    let mut cut_by_bytes = false;
-    for (idx, line) in all_lines.iter().take(TOOL_RESULT_MAX_LINES).enumerate() {
-        let remaining = TOOL_RESULT_MAX_BYTES.saturating_sub(used_bytes);
-        if line.len() > remaining || (idx > 0 && line.len() + 1 > remaining) {
-            let mut truncated = String::new();
-            let mut used = 0usize;
-            for ch in line.chars() {
-                let len = ch.len_utf8();
-                if used + len > remaining {
-                    break;
-                }
-                truncated.push(ch);
-                used += len;
+    out
+}
+
+fn spans_are_blank(spans: &[Span<'static>]) -> bool {
+    spans.iter().all(|s| s.content.trim().is_empty())
+}
+
+/// Добавить маркер только к первой непустой строке; остальные непустые
+/// строки получают отступ `indent` без глифа, пустые строки остаются пустыми.
+fn prefix_first_line(
+    lines: Vec<Vec<Span<'static>>>,
+    marker: &str,
+    indent: &str,
+    marker_style: Style,
+    indent_style: Style,
+) -> Vec<Vec<Span<'static>>> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut marked = false;
+    for spans in lines {
+        if spans_are_blank(&spans) {
+            out.push(Vec::new());
+            continue;
+        }
+        let mut prefixed = Vec::with_capacity(spans.len() + 1);
+        if marked {
+            prefixed.push(Span::styled(indent.to_string(), indent_style));
+        } else {
+            prefixed.push(Span::styled(marker.to_string(), marker_style));
+            marked = true;
+        }
+        prefixed.extend(spans);
+        out.push(prefixed);
+    }
+    out
+}
+
+/// Отступ для каждой непустой строки (без маркера); пустые строки пустые.
+fn indent_lines(
+    lines: Vec<Vec<Span<'static>>>,
+    indent: &str,
+    style: Style,
+) -> Vec<Vec<Span<'static>>> {
+    lines
+        .into_iter()
+        .map(|spans| {
+            if spans_are_blank(&spans) {
+                return Vec::new();
             }
-            shown.push(truncated);
-            cut_by_bytes = true;
-            break;
-        }
-        shown.push((*line).to_string());
-        used_bytes = used_bytes.saturating_add(line.len().saturating_add(1));
-    }
-    let truncated = shown.len() < all_lines.len() || cut_by_bytes;
-    if truncated {
-        let mut remaining_lines = all_lines.len().saturating_sub(shown.len());
-        if cut_by_bytes && remaining_lines == 0 {
-            remaining_lines = 1;
-        }
-        (shown, Some(remaining_lines))
-    } else {
-        (shown, None)
-    }
+            let mut prefixed = Vec::with_capacity(spans.len() + 1);
+            prefixed.push(Span::styled(indent.to_string(), style));
+            prefixed.extend(spans);
+            prefixed
+        })
+        .collect()
 }
 
 fn text_lines(text: &str) -> Vec<&str> {
@@ -873,15 +900,14 @@ fn text_lines(text: &str) -> Vec<&str> {
 }
 
 /// Логические (до переноса) строки записи лога в виде стилизованных спанов.
-fn entry_logical_lines(
-    entry: &LogEntry,
-    expanded: bool,
-    theme: &Theme,
-) -> Vec<Vec<Span<'static>>> {
+fn entry_logical_lines(entry: &LogEntry, expanded: bool, theme: &Theme) -> Vec<Vec<Span<'static>>> {
     let base = base_style(theme);
     match entry {
         LogEntry::Legacy(line) => {
-            vec![vec![Span::styled(line.clone(), log_line_style(line, theme))]]
+            vec![vec![Span::styled(
+                line.clone(),
+                log_line_style(line, theme),
+            )]]
         }
         LogEntry::Plain(text) => text_lines(text)
             .into_iter()
@@ -896,19 +922,15 @@ fn entry_logical_lines(
             .collect(),
         LogEntry::Prompt(text) => {
             let style = base.fg(theme.emphasis).add_modifier(Modifier::BOLD);
-            text_lines(text)
+            let lines = text_lines(text)
                 .into_iter()
-                .map(|line| vec![Span::styled(format!("▸ {line}"), style)])
-                .collect()
+                .map(|line| vec![Span::styled(line.to_string(), style)])
+                .collect();
+            prefix_first_line(lines, "▸ ", "  ", style, style)
         }
         LogEntry::Answer(text) | LogEntry::Preamble(text) => {
-            let mut out = Vec::new();
-            for mut spans in render_markdown_lines(text, base, theme) {
-                let mut with_prefix = vec![Span::styled("◯ ".to_string(), base)];
-                with_prefix.append(&mut spans);
-                out.push(with_prefix);
-            }
-            out
+            let lines = render_markdown_lines(text, base, theme);
+            prefix_first_line(lines, "◯ ", "  ", base, base)
         }
         LogEntry::Reasoning(text) => {
             let muted = base.fg(theme.muted);
@@ -917,11 +939,8 @@ fn entry_logical_lines(
             let header = format!("◇ Thinking ({lines} lines) {arrow}");
             let mut out = vec![vec![Span::styled(header, muted)]];
             if expanded {
-                for mut spans in render_markdown_lines(text, muted, theme) {
-                    let mut with_prefix = vec![Span::styled("◇ ".to_string(), muted)];
-                    with_prefix.append(&mut spans);
-                    out.push(with_prefix);
-                }
+                let body = render_markdown_lines(text, muted, theme);
+                out.extend(indent_lines(body, "  ", muted));
             }
             out
         }
@@ -942,31 +961,27 @@ fn entry_logical_lines(
                 base
             };
             let prefix = if *is_error { "✖ " } else { "↳ " };
-            let (lines, remaining) = tool_result_preview(content);
-            let mut out: Vec<Vec<Span<'static>>> = lines
-                .into_iter()
-                .map(|line| vec![Span::styled(format!("{prefix}{line}"), style)])
-                .collect();
-            if let Some(remaining) = remaining {
-                out.push(vec![Span::styled(
-                    format!("{prefix}… {remaining} more lines"),
-                    style,
-                )]);
-            }
-            out
+            let line = format!("{prefix}{}", tool_result_line(content));
+            vec![vec![Span::styled(line, style)]]
         }
         LogEntry::Error(text) => {
             let style = base.fg(theme.err).add_modifier(Modifier::BOLD);
-            text_lines(text)
+            let lines = text_lines(text)
                 .into_iter()
-                .map(|line| vec![Span::styled(format!("✖ {line}"), style)])
-                .collect()
+                .map(|line| vec![Span::styled(line.to_string(), style)])
+                .collect();
+            prefix_first_line(lines, "✖ ", "  ", style, style)
         }
     }
 }
 
 /// Перенести стилизованные спаны по ширине, сохраняя стили каждого символа.
-fn wrap_styled(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
+/// Если задан `indent`, каждая строка после первой получает этот отступ.
+fn wrap_styled(
+    spans: &[Span<'static>],
+    width: usize,
+    indent: Option<(&str, Style)>,
+) -> Vec<Vec<Span<'static>>> {
     if width == 0 {
         return Vec::new();
     }
@@ -979,12 +994,23 @@ fn wrap_styled(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>>
     if chars.is_empty() {
         return vec![Vec::new()];
     }
+    let indent_cols = indent.map(|(text, _)| text.chars().count()).unwrap_or(0);
+    let continuation_width = width.saturating_sub(indent_cols).max(1);
     let mut lines = Vec::new();
-    for chunk in chars.chunks(width) {
+    let mut start = 0usize;
+    let mut first = true;
+    while start < chars.len() {
+        let limit = if first { width } else { continuation_width };
+        let end = (start + limit).min(chars.len());
         let mut line: Vec<Span<'static>> = Vec::new();
+        if !first {
+            if let Some((text, style)) = indent {
+                line.push(Span::styled(text.to_string(), style));
+            }
+        }
         let mut current_style: Option<Style> = None;
         let mut current_text = String::new();
-        for (ch, style) in chunk {
+        for (ch, style) in &chars[start..end] {
             if current_style != Some(*style) {
                 if let Some(prev) = current_style {
                     line.push(Span::styled(std::mem::take(&mut current_text), prev));
@@ -997,6 +1023,8 @@ fn wrap_styled(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>>
             line.push(Span::styled(current_text, prev));
         }
         lines.push(line);
+        start = end;
+        first = false;
     }
     lines
 }
@@ -1009,10 +1037,29 @@ fn entry_visual_lines(
     width: u16,
 ) -> Vec<Vec<Span<'static>>> {
     let mut out = Vec::new();
+    let indent_style = base_style(theme);
+    let indent = if matches!(entry, LogEntry::Legacy(_)) {
+        None
+    } else {
+        Some(("  ", indent_style))
+    };
     for logical in entry_logical_lines(entry, expanded, theme) {
-        out.extend(wrap_styled(&logical, width as usize));
+        out.extend(wrap_styled(&logical, width as usize, indent));
     }
     out
+}
+
+/// Запись, перед которой ставится пустая строка, отделяющая реплики диалога
+/// (`Prompt`, `Answer`, `Preamble`, `Error`) от предыдущих записей.
+pub fn is_conversational_entry(entry: &LogEntry) -> bool {
+    matches!(
+        entry,
+        LogEntry::Prompt(_) | LogEntry::Answer(_) | LogEntry::Preamble(_) | LogEntry::Error(_)
+    )
+}
+
+fn separator_before(log: &[LogEntry], idx: usize) -> usize {
+    usize::from(idx > 0 && is_conversational_entry(&log[idx]))
 }
 
 /// Сколько визуальных строк займёт одна запись лога при ширине `width`.
@@ -1022,17 +1069,51 @@ pub fn entry_visual_line_count(entry: &LogEntry, expanded: bool, width: u16) -> 
 }
 
 /// Сколько визуальных строк займёт типизированный лог целиком.
-pub fn entries_visual_line_count(
-    log: &[LogEntry],
-    expanded_reasoning: Option<usize>,
-    width: u16,
-) -> usize {
+pub fn entries_visual_line_count(log: &[LogEntry], expanded_reasoning: bool, width: u16) -> usize {
+    let theme = Theme::light();
     log.iter()
         .enumerate()
         .map(|(idx, entry)| {
-            entry_visual_line_count(entry, expanded_reasoning == Some(idx), width)
+            entry_visual_lines(entry, expanded_reasoning, &theme, width).len()
+                + separator_before(log, idx)
         })
         .sum()
+}
+
+/// Визуальная строка (от начала лога), с которой начинается запись `idx`.
+pub fn entry_top_visual_line(
+    log: &[LogEntry],
+    idx: usize,
+    expanded_reasoning: bool,
+    width: u16,
+) -> usize {
+    let theme = Theme::light();
+    log.iter()
+        .take(idx)
+        .enumerate()
+        .map(|(i, entry)| {
+            entry_visual_lines(entry, expanded_reasoning, &theme, width).len()
+                + separator_before(log, i)
+        })
+        .sum()
+}
+
+/// Все визуальные строки типизированного лога (с разделителями между
+/// репликами диалога).
+fn log_visual_lines(
+    log: &[LogEntry],
+    expanded_reasoning: bool,
+    theme: &Theme,
+    width: u16,
+) -> Vec<Vec<Span<'static>>> {
+    let mut out = Vec::new();
+    for (idx, entry) in log.iter().enumerate() {
+        if separator_before(log, idx) == 1 {
+            out.push(Vec::new());
+        }
+        out.extend(entry_visual_lines(entry, expanded_reasoning, theme, width));
+    }
+    out
 }
 
 /// Подсказка в пустом поле ввода (R7).
@@ -1131,20 +1212,19 @@ pub fn draw(
 ) {
     let entries: Vec<LogEntry> = log.iter().cloned().map(LogEntry::Legacy).collect();
     draw_entries(
-        frame, zones, theme, &entries, None, input, cursor, scroll, status,
+        frame, zones, theme, &entries, false, input, cursor, scroll, status,
     );
 }
 
-/// Отрисовать кадр по типизированному логу (R13): reasoning-блоки
-/// сворачиваются, кроме записи с индексом `expanded_reasoning`, Markdown
-/// разбирается во время отрисовки.
+/// Отрисовать кадр по типизированному логу: все reasoning-блоки раскрыты,
+/// если `expanded_reasoning`, Markdown разбирается во время отрисовки.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_entries(
     frame: &mut Frame,
     zones: &Zones,
     theme: &Theme,
     log: &[LogEntry],
-    expanded_reasoning: Option<usize>,
+    expanded_reasoning: bool,
     input: &str,
     cursor: usize,
     scroll: usize,
@@ -1159,13 +1239,10 @@ pub fn draw_entries(
 
     // Лог: перенос длинных строк + автопрокрутка к концу.
     let log_inner = zone_inner(zones.log);
-    let mut visual_lines: Vec<Line> = Vec::new();
-    for (idx, entry) in log.iter().enumerate() {
-        let expanded = expanded_reasoning == Some(idx);
-        for spans in entry_visual_lines(entry, expanded, theme, log_inner.width) {
-            visual_lines.push(Line::from(spans));
-        }
-    }
+    let visual_lines: Vec<Line> = log_visual_lines(log, expanded_reasoning, theme, log_inner.width)
+        .into_iter()
+        .map(Line::from)
+        .collect();
     let total = visual_lines.len();
     let log_paragraph = Paragraph::new(Text::from(visual_lines))
         .block(zone_block("log", theme))
@@ -1788,11 +1865,7 @@ mod tests {
     fn markdown_inline_styles_and_block_prefixes_use_theme_roles() {
         let theme = theme();
         let base = base_style(&theme);
-        let spans = parse_inline(
-            "**bold** *it* _em_ `code` ~~old~~ **unclosed",
-            base,
-            &theme,
-        );
+        let spans = parse_inline("**bold** *it* _em_ `code` ~~old~~ **unclosed", base, &theme);
         let find = |needle: &str| {
             spans
                 .iter()
@@ -1804,10 +1877,14 @@ mod tests {
         assert!(find("em").style.add_modifier.contains(Modifier::ITALIC));
         assert_eq!(find("code").style.fg, Some(theme.emphasis));
         assert_eq!(find("code").style.bg, Some(theme.surface));
-        assert!(find("old").style.add_modifier.contains(Modifier::CROSSED_OUT));
+        assert!(find("old")
+            .style
+            .add_modifier
+            .contains(Modifier::CROSSED_OUT));
         assert!(spans_text(&spans).contains("**unclosed"));
 
-        let md = "# Title\n## Sub\n- item\n1. first\n> quoted\n---\n```rust\nlet x = 1;\n```\nafter";
+        let md =
+            "# Title\n## Sub\n- item\n1. first\n> quoted\n---\n```rust\nlet x = 1;\n```\nafter";
         let lines = render_markdown_lines(md, base, &theme);
         let texts: Vec<String> = lines.iter().map(|l| spans_text(l)).collect();
         assert_eq!(
@@ -1841,19 +1918,55 @@ mod tests {
         let expanded = entry_logical_lines(&entry, true, &theme);
         assert_eq!(expanded.len(), 3);
         assert_eq!(spans_text(&expanded[0]), "◇ Thinking (2 lines) ▾");
-        assert_eq!(spans_text(&expanded[1]), "◇ first bold");
+        assert_eq!(spans_text(&expanded[1]), "  first bold");
         let bold = expanded[1]
             .iter()
             .find(|s| s.content.as_ref() == "bold")
             .expect("bold span");
         assert!(bold.style.add_modifier.contains(Modifier::BOLD));
         assert_eq!(bold.style.fg, Some(theme.muted));
-        assert_eq!(spans_text(&expanded[2]), "◇ second");
+        assert_eq!(spans_text(&expanded[2]), "  second");
 
         assert_eq!(entry_visual_line_count(&entry, false, 40), 1);
         assert_eq!(entry_visual_line_count(&entry, true, 40), 3);
-        assert_eq!(entries_visual_line_count(std::slice::from_ref(&entry), Some(0), 40), 3);
-        assert_eq!(entries_visual_line_count(&[entry], None, 40), 1);
+        assert_eq!(
+            entries_visual_line_count(std::slice::from_ref(&entry), true, 40),
+            3
+        );
+        assert_eq!(entries_visual_line_count(&[entry], false, 40), 1);
+    }
+
+    #[test]
+    fn answer_prefix_only_on_first_line_and_blank_lines_stay_empty() {
+        let theme = theme();
+        let entry = LogEntry::Answer("one\n\ntwo".to_string());
+        let lines = entry_logical_lines(&entry, false, &theme);
+        let texts: Vec<String> = lines.iter().map(|l| spans_text(l)).collect();
+        assert_eq!(texts, vec!["◯ one", "", "  two"]);
+        assert!(lines[1].is_empty());
+
+        // Перенос длинной строки получает отступ без глифа.
+        let wrapped = entry_visual_lines(&entry, false, &theme, 6);
+        assert_eq!(spans_text(&wrapped[0]), "◯ one");
+        assert!(wrapped[1].is_empty());
+        assert_eq!(spans_text(&wrapped[2]), "  two");
+        let long = LogEntry::Answer("abcdefghij".to_string());
+        let wrapped_long = entry_visual_lines(&long, false, &theme, 6);
+        assert_eq!(spans_text(&wrapped_long[0]), "◯ abcd");
+        assert_eq!(spans_text(&wrapped_long[1]), "  efgh");
+        assert_eq!(spans_text(&wrapped_long[2]), "  ij");
+
+        // Пустая строка-разделитель перед каждой репликой диалога.
+        let log = vec![
+            LogEntry::Prompt("hi".to_string()),
+            LogEntry::ToolCall {
+                name: "read".to_string(),
+                arguments: "{}".to_string(),
+            },
+            LogEntry::Answer("ok".to_string()),
+        ];
+        // Prompt(1) + ToolCall(1) + разделитель(1) + Answer(1).
+        assert_eq!(entries_visual_line_count(&log, false, 40), 4);
     }
 
     #[test]
@@ -1875,36 +1988,29 @@ mod tests {
         let call_text = spans_text(&call_lines[0]);
         assert!(call_text.starts_with("⚙ read {\\n"));
         assert_eq!(call_lines[0][0].style.fg, Some(theme.accent));
-        assert!(call_lines[0][0]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD));
+        assert!(call_lines[0][0].style.add_modifier.contains(Modifier::BOLD));
 
         let content: String = (0..30).map(|i| format!("row {i}\n")).collect();
-        let (shown, remaining) = tool_result_preview(&content);
-        assert_eq!(shown.len(), TOOL_RESULT_MAX_LINES);
-        assert_eq!(remaining, Some(10));
+        assert_eq!(tool_result_line(&content), "row 0 … 29 more lines");
         let result = LogEntry::ToolResult {
             content,
             is_error: false,
         };
         let result_lines = entry_logical_lines(&result, false, &theme);
-        assert_eq!(result_lines.len(), 21);
-        assert_eq!(spans_text(&result_lines[0]), "↳ row 0");
-        assert_eq!(spans_text(&result_lines[20]), "↳ … 10 more lines");
+        assert_eq!(result_lines.len(), 1);
+        assert_eq!(spans_text(&result_lines[0]), "↳ row 0 … 29 more lines");
         assert_eq!(result_lines[0][0].style.fg, Some(theme.fg));
 
-        let huge = "x".repeat(3000);
-        let (shown, remaining) = tool_result_preview(&huge);
-        assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0].len(), TOOL_RESULT_MAX_BYTES);
-        assert_eq!(remaining, Some(1));
+        let huge = "x".repeat(300).repeat(10);
+        let huge_line = tool_result_line(&huge);
+        assert_eq!(huge_line.chars().count(), TOOL_RESULT_PREVIEW_CHARS + 1);
+        assert!(huge_line.ends_with('…'));
 
-        // Усечение по байтам не рвёт многобайтовый UTF-8 символ.
+        // Усечение по символам не рвёт многобайтовый UTF-8.
         let cyrillic = "я".repeat(1500);
-        let (shown, remaining) = tool_result_preview(&cyrillic);
-        assert_eq!(shown[0].len(), TOOL_RESULT_MAX_BYTES);
-        assert_eq!(remaining, Some(1));
+        let cyrillic_line = tool_result_line(&cyrillic);
+        assert_eq!(cyrillic_line.chars().count(), TOOL_RESULT_PREVIEW_CHARS + 1);
+        assert!(cyrillic_line.ends_with('…'));
 
         let error = LogEntry::ToolResult {
             content: "boom".to_string(),
@@ -1946,9 +2052,8 @@ mod tests {
                 .map(|c| c.symbol())
                 .collect()
         };
-        let _ = rat_terminal.draw(|frame| {
-            draw_entries(frame, &zones, &theme, &log, None, "", 0, 0, "ok")
-        });
+        let _ = rat_terminal
+            .draw(|frame| draw_entries(frame, &zones, &theme, &log, false, "", 0, 0, "ok"));
         let screen = screen_of(&rat_terminal);
         assert!(screen.contains("◇ Thinking (1 lines) ▸"));
         assert!(screen.contains("⚙ read {\"path\":\"a.txt\"}"));
@@ -1957,11 +2062,11 @@ mod tests {
         assert!(screen.contains("code"));
         assert!(!screen.contains("hidden"));
 
-        let _ = rat_terminal.draw(|frame| {
-            draw_entries(frame, &zones, &theme, &log, Some(0), "", 0, 0, "ok")
-        });
+        let _ = rat_terminal
+            .draw(|frame| draw_entries(frame, &zones, &theme, &log, true, "", 0, 0, "ok"));
         let expanded_screen = screen_of(&rat_terminal);
         assert!(expanded_screen.contains("◇ Thinking (1 lines) ▾"));
-        assert!(expanded_screen.contains("◇ hidden thought"));
+        assert!(expanded_screen.contains("  hidden thought"));
+        assert!(!expanded_screen.contains("◇ hidden"));
     }
 }
